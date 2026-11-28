@@ -788,6 +788,17 @@ std::vector<uint32_t> region_gen(kPages / kRegionPages);
 // (and the generation every page of a region was written at, at least: a large stamp (a storage buffer a dispatch may
 // write, hundreds of MB) marks whole regions, not 512 pages each; it took dispatches 8-150 ms)
 std::vector<uint32_t> region_full(kPages / kRegionPages);
+// (ReLink-R 0.0.15, RX_VK_MSYNC_BLOCKS) a third level: the newest generation of each block of 64 pages (256 KB), raised with
+// every page and whole region stamped, so it is never below a page's generation in the block. A mirror sync skips a clean
+// block of a dirty 2 MB region instead of reading its 64 page generations: the parallel replay's pre-sync walked 140,000 pages
+// a big command buffer to find 1,500 dirty ones (1.1 ms on the serial lead-in). Every step of the walk for a clean page is
+// gated on its being dirty, so the skip changes nothing synced. RX_VK_MSYNC_BLOCKS=0: the page walk as before
+constexpr uint64_t kBlockPages = 64;
+std::vector<uint32_t> block_gen(kPages / kBlockPages);
+bool msync_blocks_on() {
+    static const bool on = !(getenv("RX_VK_MSYNC_BLOCKS") && atoi(getenv("RX_VK_MSYNC_BLOCKS")) == 0);
+    return on;
+}
 inline uint32_t load_u32(uint32_t& x) {
     return std::atomic_ref<uint32_t>(x).load(std::memory_order_acquire);
 }
@@ -809,6 +820,7 @@ void stamp_page(uint64_t p, uint32_t g) {
         std::fill(c.get(), c.get() + kChunkPages, 0u);
     }
     store_u32(c[p % kChunkPages], g);
+    store_u32(block_gen[p / kBlockPages], g);   // (before the region's: a reader that sees the region's sees the block's)
     region_gen[p / kRegionPages] = g;
 }
 } // namespace
@@ -1032,6 +1044,7 @@ void memory_stamp(uint64_t guest, uint64_t size) {
     for (uint64_t p = p0; p <= p1;) {
         if (p % kRegionPages == 0 && p + kRegionPages - 1 <= p1) {   // (a whole region)
             store_u32(region_full[p / kRegionPages], g);
+            for (uint64_t b = 0; b < kRegionPages / kBlockPages; b++) store_u32(block_gen[p / kBlockPages + b], g);
             region_gen[p / kRegionPages] = g;
             p += kRegionPages;
             continue;
@@ -3683,6 +3696,10 @@ void mirror_sync(Pool& p) {
     for (uint64_t page = p.lo >> kPageShift; page < (p.hi + 4095) >> kPageShift;) {
         if (page % kRegionPages == 0 && region_gen[page / kRegionPages] <= p.synced_gen) {
             page += kRegionPages;   // (a clean 2 MB region)
+            continue;
+        }
+        if (page % kBlockPages == 0 && msync_blocks_on() && load_u32(block_gen[page / kBlockPages]) <= p.synced_gen) {
+            page += kBlockPages;   // (ReLink-R 0.0.15: a clean block of 64 pages)
             continue;
         }
         const uint32_t pg = page_gen(page);
