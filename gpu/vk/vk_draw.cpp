@@ -3218,6 +3218,14 @@ bool dispatch_hazards_on() {
     static const bool on = !getenv("RX_VK_DISPATCH_HAZARDS") || atoi(getenv("RX_VK_DISPATCH_HAZARDS")) != 0;
     return on;
 }
+/// (ReLink-R 0.0.15) RX_VK_DISPATCH_HAZARDS_PAR=1: the same rule inside a parallel replay's segments. Every piece of the rule's state is the
+/// recording thread's own (hz_since, hz_cmd, hz_epoch_after, thread_work) and a skip needs the dispatches before on the SAME command buffer
+/// with nothing else recorded since, so a segment's first dispatch (a new command buffer) always keeps its barrier, exactly as in serial
+/// replay. The heavy areas record their big command buffers in segments, where every dispatch kept a full barrier. Off unless set
+bool dispatch_hazards_par_on() {
+    static const bool on = getenv("RX_VK_DISPATCH_HAZARDS_PAR") && atoi(getenv("RX_VK_DISPATCH_HAZARDS_PAR")) != 0;
+    return on;
+}
 void hz_note(const VkDescriptorBufferInfo& bi, bool written) {
     if (bi.buffer == VK_NULL_HANDLE) return;
     const VkDeviceSize end = bi.range == VK_WHOLE_SIZE ? ~VkDeviceSize(0) : bi.offset + bi.range;
@@ -10454,7 +10462,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     // wgpu's own tracking, and MKW's compute chains read what the one before wrote)
     static const bool no_order = getenv("RX_VK_NO_DISPATCH_ORDER") != nullptr;
     {
-        const bool may_skip = dispatch_hazards_on() && !par_active.load(std::memory_order_relaxed) && cmd == hz_cmd &&
+        const bool may_skip = dispatch_hazards_on() && (!par_active.load(std::memory_order_relaxed) || dispatch_hazards_par_on()) && cmd == hz_cmd &&
                               thread_work == hz_epoch_after && hz_independent();
         if (work_since_barrier && !no_order && !may_skip) {
             full_barrier(cmd, "barrier (dispatch)");
