@@ -2475,6 +2475,13 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                          cap_ms, wait_max_ms);
             }
             st_cut += !done;
+            {   // (ReLink-R 0.0.15, RX_VK_LOG_CUTS=1: each cut wait with the frame log's clock, prof_now, to match one-frame faults to it)
+                static const bool log_cuts = getenv("RX_VK_LOG_CUTS") && atoi(getenv("RX_VK_LOG_CUTS")) != 0;
+                static std::atomic<int> told_cuts{0};
+                if (log_cuts && !done && told_cuts++ < 2000)
+                    logf("vk: capture wait cut at t=%lld ns after %d ms (value %llu, done %llu, %zu late pages)", (long long)prof_now(), cap_ms,
+                         (unsigned long long)c->late_value, (unsigned long long)vk_timeline_completed(), c->late.size());
+            }
             if (++st_waits % 1200 == 0)
                 logf("vk: captures' waits for late pages: %lld, %lld of them cut; the cap now %d ms (RX_VK_CAPTURE_WAIT_MAX_MS %d%s, "
                      "the waits' 90th percentile %.1f ms)", (long long)st_waits.load(), (long long)st_cut.load(), cap_ms,
