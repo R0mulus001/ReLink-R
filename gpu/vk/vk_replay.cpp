@@ -2567,6 +2567,15 @@ void submit_memory_work(uint64_t value) {
     const auto m2 = std::chrono::steady_clock::now();
     memory_collect_written();
     const auto m3 = std::chrono::steady_clock::now();
+    {   // (ReLink-R 0.0.14, the frame-time spikes: a submit's memory work over 8 ms, by part and thread; 40 of them logged)
+        const double tot = std::chrono::duration<double, std::milli>(m3 - m0).count();
+        static std::atomic<int> slow_logged{0};
+        if (tot >= 8.0 && presents_now >= 600 && slow_logged.fetch_add(1) < 40)
+            logf("vk: slow memory work (%s): %.1f ms: maps %.1f, capture taken %.1f, writes collected %.1f",
+                 vk_on_present_thread() ? "presenting thread" : "other thread", tot,
+                 std::chrono::duration<double, std::milli>(m1 - m0).count(), std::chrono::duration<double, std::milli>(m2 - m1).count(),
+                 std::chrono::duration<double, std::milli>(m3 - m2).count());
+    }
     {   // (every 600 submits: what the memory work before a submit's recording cost)
         static double a, b, c;
         static int64_t k;
