@@ -799,6 +799,13 @@ bool msync_blocks_on() {
     static const bool on = !(getenv("RX_VK_MSYNC_BLOCKS") && atoi(getenv("RX_VK_MSYNC_BLOCKS")) == 0);
     return on;
 }
+/// (ReLink-R 0.0.15) RX_VK_MSYNC_BLOCKS_CHECK=1: a block the summary calls clean is walked all the same and nothing is skipped; any page
+/// in it newer than the pool's sync is counted and logged (the first 40): a miss of the summary. The picture is the full walk's
+std::atomic<int64_t> st_blk_checked{0}, st_blk_missed{0};
+bool msync_blocks_check() {
+    static const bool on = getenv("RX_VK_MSYNC_BLOCKS_CHECK") && atoi(getenv("RX_VK_MSYNC_BLOCKS_CHECK")) != 0;
+    return on;
+}
 inline uint32_t load_u32(uint32_t& x) {
     return std::atomic_ref<uint32_t>(x).load(std::memory_order_acquire);
 }
@@ -3699,8 +3706,22 @@ void mirror_sync(Pool& p) {
             continue;
         }
         if (page % kBlockPages == 0 && msync_blocks_on() && load_u32(block_gen[page / kBlockPages]) <= p.synced_gen) {
-            page += kBlockPages;   // (ReLink-R 0.0.15: a clean block of 64 pages)
-            continue;
+            if (!msync_blocks_check()) {
+                page += kBlockPages;   // (ReLink-R 0.0.15: a clean block of 64 pages)
+                continue;
+            }
+            const uint64_t end = std::min<uint64_t>(page + kBlockPages, (p.hi + 4095) >> kPageShift);
+            for (uint64_t q = page; q < end; q++)
+                if (page_gen(q) > p.synced_gen) {
+                    const int64_t m = st_blk_missed.fetch_add(1);
+                    if (m < 40)
+                        logf("vk: RX_VK_MSYNC_BLOCKS_CHECK: page %#llx is gen %u, its block's summary %u, the pool %#llx synced at %u: "
+                             "the summary missed it (%lld so far)", (unsigned long long)(q << kPageShift), page_gen(q),
+                             load_u32(block_gen[page / kBlockPages]), (unsigned long long)p.lo, (unsigned)p.synced_gen, (long long)m + 1);
+                }
+            if (st_blk_checked.fetch_add(1) % 200000 == 199999)
+                logf("vk: RX_VK_MSYNC_BLOCKS_CHECK: %lld clean blocks walked all the same, %lld pages the summary missed",
+                     (long long)st_blk_checked.load(), (long long)st_blk_missed.load());
         }
         const uint32_t pg = page_gen(page);
         const bool dirty = pg > p.synced_gen;
