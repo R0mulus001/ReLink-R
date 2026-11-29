@@ -2226,6 +2226,7 @@ const uint8_t* replay_handle(VkCommandBuffer& cmd, const uint8_t* h, bool may_st
     // (relink, 12/11: where a command buffer's time in segments goes: what is done here before the threads have anything,
     // how long the first takes to start, what they record, the submits, what follows)
     static double setup_ms, wake_ms, rec_sum_ms, rec_max_ms, last_ms, submit_ms, tail_ms;
+    static double presync_ms, presubmit_ms;   // (ReLink-R 0.0.14: of setup_ms, the mirrors' pre-sync and the part before's submit)
     const auto t_pre0 = std::chrono::steady_clock::now();
     const auto ms_since = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
@@ -2262,8 +2263,11 @@ const uint8_t* replay_handle(VkCommandBuffer& cmd, const uint8_t* h, bool may_st
     Recording& r = *rec_cur;
     end_pass(r.cmd);
     full_barrier(r.cmd);
+    const auto t_ps0 = std::chrono::steady_clock::now();
     memory_sync_mirrors_before_segments();   // (in r's uploads, ahead of every segment)
+    const auto t_ps1 = std::chrono::steady_clock::now();
     submit_recording(r, false);
+    presync_ms += ms_since(t_ps0, t_ps1), presubmit_ms += ms_since(t_ps1, std::chrono::steady_clock::now());
     static uint64_t seq = 0;   // (the segments' order, across submissions: a recording's uploads precede it)
     const uint64_t base = ++seq;
     seq += seg.size();
@@ -2425,6 +2429,17 @@ const uint8_t* replay_handle(VkCommandBuffer& cmd, const uint8_t* h, bool may_st
              "after %.2f ms, %.2f ms recorded in all (the longest segment %.2f ms), the last done at %.2f ms, the submits %.2f ms, "
              "%.2f ms here after", setup_ms / 240, wake_ms / 240, rec_sum_ms / 240, rec_max_ms / 240, last_ms / 240, submit_ms / 240,
              tail_ms / 240);
+        logf("vk: parallel replay, the part before the threads (ReLink-R 0.0.14): the mirrors' pre-sync %.2f ms, the part "
+             "before's submit %.2f ms, the rest %.2f ms (a command buffer)", presync_ms / 240, presubmit_ms / 240,
+             (setup_ms - presync_ms - presubmit_ms) / 240);
+        {
+            double pools, clean, walked, dirty, clean_ms, dirty_ms;
+            memory_presync_stats(&pools, &clean, &walked, &dirty, &clean_ms, &dirty_ms);
+            logf("vk: parallel replay, the mirrors' pre-sync (ReLink-R 0.0.14): %.1f pools synced, %.1f of them with no dirty page "
+                 "(%.2f ms), the others %.2f ms; %.0f pages walked in all syncs, %.0f dirty (a command buffer)", pools / 240,
+                 clean / 240, clean_ms / 240, dirty_ms / 240, walked / 240, dirty / 240);
+        }
+        presync_ms = presubmit_ms = 0;
         dry_ms = seg_ms = segs_n = wait_ms = locks_n = 0;
         setup_ms = wake_ms = rec_sum_ms = rec_max_ms = last_ms = submit_ms = tail_ms = 0;
     }
@@ -2552,6 +2567,15 @@ void submit_memory_work(uint64_t value) {
     const auto m2 = std::chrono::steady_clock::now();
     memory_collect_written();
     const auto m3 = std::chrono::steady_clock::now();
+    {   // (ReLink-R 0.0.14, the frame-time spikes: a submit's memory work over 8 ms, by part and thread; 40 of them logged)
+        const double tot = std::chrono::duration<double, std::milli>(m3 - m0).count();
+        static std::atomic<int> slow_logged{0};
+        if (tot >= 8.0 && presents_now >= 600 && slow_logged.fetch_add(1) < 40)
+            logf("vk: slow memory work (%s): %.1f ms: maps %.1f, capture taken %.1f, writes collected %.1f",
+                 vk_on_present_thread() ? "presenting thread" : "other thread", tot,
+                 std::chrono::duration<double, std::milli>(m1 - m0).count(), std::chrono::duration<double, std::milli>(m2 - m1).count(),
+                 std::chrono::duration<double, std::milli>(m3 - m2).count());
+    }
     {   // (every 600 submits: what the memory work before a submit's recording cost)
         static double a, b, c;
         static int64_t k;
@@ -2771,6 +2795,7 @@ void do_submit(const uint64_t* handles, int n) {   // (RX_VK_ASYNC=0: on the sub
     run_submit(handles, n, ++q_values, 0, true);
 }
 
+int drain_why_now = -1;   // (the drain forcing waits now: an index of st_forced; sync_order_mu)
 /// A stopped queue on (forced: past the wait it stopped at), then its later submits, as far as their waits allow
 void resume_queue(uint64_t queue, bool forced) {
     QueueRun& q = qruns[queue];
@@ -2797,6 +2822,18 @@ void resume_queue(uint64_t queue, bool forced) {
             q.handles.clear();
             const uint8_t* from = forced ? op_next(q.p) : q.p;
             (forced ? st_forced_waits : st_resumed)++;
+            if (forced) {   // (ReLink-R 0.0.15, RX_VK_LOG_FORCED=1: each wait gone past with the frame log's clock, prof_now)
+                static const bool log_forced = getenv("RX_VK_LOG_FORCED") && atoi(getenv("RX_VK_LOG_FORCED")) != 0;
+                static int told_forced = 0;
+                if (log_forced && told_forced++ < 4000) {
+                    const nvn_p_wait_event w = wait_at(q.p);
+                    static const char* const why_s[5] = {"present", "release", "wait", "time", "?"};
+                    logf("vk: wait gone past at t=%lld ns (%s; submission %llu, queue %#llx, event %#llx %s %u, has %u)", (long long)prof_now(),
+                         why_s[drain_why_now >= 0 && drain_why_now < 4 ? drain_why_now : 4], (unsigned long long)q.value,
+                         (unsigned long long)queue, (unsigned long long)w.gpu, w.mode == 0 ? "==" : ">=", w.value,
+                         event_value_in(ev_values, w.gpu));
+                }
+            }
             if (!run_submit(handles.data(), (int)handles.size(), q.value, queue, false, q.cb, from, true)) return;
             continue;
         }
@@ -2825,6 +2862,7 @@ void drain(int why) {
     st_stopped_max_ms = std::max(st_stopped_max_ms,
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - blocked_since).count());
     burst_begin(0);
+    drain_why_now = why;
     for (;;) {
         schedule();
         uint64_t best = UINT64_MAX, bq = 0;
@@ -2833,6 +2871,7 @@ void drain(int why) {
         if (best == UINT64_MAX) break;
         resume_queue(bq, qruns[bq].waiting);
     }
+    drain_why_now = -1;
     burst_end();
     update_blocked();
 }
@@ -3234,14 +3273,69 @@ void invalidate(uint64_t gpu, uint64_t size) {
             std::array<uint32_t, 4> w{};
             host->gpu_read(gpu, w.data(), 16);
             std::lock_guard lk(mu);
+            // (ReLink-R 0.0.15, RX_VK_METER_HOLD_PENDING, on by default; =0 as before) a zero is held only while the block has new sums
+            // on their way: a meter dispatch into it since its last read. With none, the zero is the block's true value (the game's own
+            // store after its last read, as the console's GPU leaves it): at Hyrule Castle's entrance one of the two meter programs
+            // never runs, and the hold handed the game that block's last sums from the zone before at every read (472 of 555 reads
+            // standing, 1,562 turning: RX_VK_METER_LOG), and wrote them into guest memory: the exposure adapted to another place's
+            // light, the scene overexposed
+            static const bool pending_only = !getenv("RX_VK_METER_HOLD_PENDING") || atoi(getenv("RX_VK_METER_HOLD_PENDING")) != 0;
+            int64_t n = 0;
+            uint64_t v = 0;
+            memory_meter_take(host->gpu_guest(gpu), &n, &v);
+            bool held = false;
+            static std::atomic<int64_t> st_true_zero{0};
             if (w[0] | w[1] | w[2] | w[3]) {
                 last[gpu] = w;
+            } else if (pending_only && !n) {
+                st_true_zero++;   // (no new sums since the last read: the zero stands)
             } else if (auto it = last.find(gpu); it != last.end()) {
                 host->gpu_write(gpu, it->second.data(), 16);
                 st_given++;
+                held = true;
             }
+            {   // (ReLink-R 0.0.15, RX_VK_METER_LOG=<rows>: each read of a meter block with the frame log's clock, what it found, whether
+                // it was held, the meter dispatches into that block since its last read and whether the newest of them was done on the
+                // GPU: a zero with a dispatch not done = read before its result landed; a zero with no dispatch = no new sums at all)
+                static const int rows = getenv("RX_VK_METER_LOG") ? atoi(getenv("RX_VK_METER_LOG")) : 0;
+                static std::atomic<int> told{0};
+                if (rows > 0 && told++ < rows) {
+                    const uint64_t done = vk_timeline_completed();
+                    logf("vk: meter read t=%lld ns %#llx: %08x %08x %08x %08x%s; dispatches since last read %lld, newest in %llu, done %llu (%s)",
+                         (long long)prof_now(), (unsigned long long)host->gpu_guest(gpu), w[0], w[1], w[2], w[3], held ? " zero HELD" : "",
+                         (long long)n, (unsigned long long)v, (unsigned long long)done, !n ? "no dispatch" : v > done ? "NOT DONE" : "done");
+                }
+            }
+            if (st_reads.load() % 2000 == 1999 && st_true_zero.load())
+                logf("vk: exposure sums: %lld zero reads of a block with no new sums kept as zero (RX_VK_METER_HOLD_PENDING)",
+                     (long long)st_true_zero.exchange(0));
             if (++st_reads % 2000 == 0)
                 logf("vk: exposure sums: 2000 reads, %lld of them given the last result again (RX_VK_METER_HOLD)", (long long)st_given.exchange(0));
+        }
+    }
+    {   // (ReLink-R 0.0.15, RX_VK_SKY_LOG=<rows>) the rare one-frame fault (the scenery unlit, sky / fog / HUD right): does the game read
+        // the sky light's sums as zero (cleared on the GPU right before their adds) at its frames? Each zero read is logged with the
+        // frame log's clock, and whether the adds' submission was done; a count of all reads every 5,000. Off: nothing is done
+        static const int rows = getenv("RX_VK_SKY_LOG") ? atoi(getenv("RX_VK_SKY_LOG")) : 0;
+        uint64_t at = 0, sv = 0;
+        uint32_t sn = 0;
+        if (rows > 0 && size && memory_sky_find(host->gpu_guest(gpu), size, &at, &sn, &sv)) {
+            static std::atomic<int64_t> st_reads{0}, st_zero{0};
+            static std::atomic<int> told{0};
+            uint32_t w[16]{};
+            sn = std::min<uint32_t>(sn, sizeof w);
+            host->gpu_read(gpu + (at - host->gpu_guest(gpu)), w, sn);
+            bool zero = true;
+            for (uint32_t i = 0; i < sn / 4; i++) zero &= w[i] == 0;
+            if (zero) {
+                st_zero++;
+                const uint64_t done = vk_timeline_completed();
+                if (told++ < rows)
+                    logf("vk: sky sums read ZERO t=%lld ns %#llx +%u: adds in %llu, done %llu (%s)", (long long)prof_now(),
+                         (unsigned long long)at, sn, (unsigned long long)sv, (unsigned long long)done, sv > done ? "NOT DONE" : "done");
+            }
+            if (++st_reads % 5000 == 0)
+                logf("vk: sky sums: 5000 reads, %lld zero (RX_VK_SKY_LOG)", (long long)st_zero.exchange(0));
         }
     }
     if (size && size <= 0x4000 && !memory_readback_wait_on()) {
@@ -5165,13 +5259,57 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
 void submit(const uint64_t* handles, int n) {
     submit_q(handles, n, 0);
 }
+// ---- (ReLink-R 0.0.15) The present holds for stopped work. A present forced every queue stopped at an event wait past it
+// (drain 0): the frame's lit passes, stopped at the wait for work another of the game's threads had not submitted yet, ran
+// before that work and read what it makes before it was made - for one frame the lit scene black, Link a silhouette, the HUD
+// right (HeyListen measured the same on its order thread: every dark frame on a present that forced its lit passes' waits,
+// events short of their values; its fix, pipe4c: the present held until the waits are met). Here the present lets the
+// game's other threads submit for up to RX_VK_PRESENT_HOLD_MS (0: off, as before) while what they set lets the stopped work
+// on as its waits are met; only what is still stopped after that is forced, as before. Taken only with a queue stopped at
+// the present (~90 presents in a 37,000-frame tour) ----
+std::atomic<int64_t> st_ph_holds{0}, st_ph_met{0}, st_ph_timeouts{0}, st_ph_us{0};
+int present_hold_ms() {
+    static const int v = getenv("RX_VK_PRESENT_HOLD_MS") ? std::max(0, std::min(200, atoi(getenv("RX_VK_PRESENT_HOLD_MS")))) : 0;
+    return v;
+}
+void present_hold(std::unique_lock<std::mutex>& order) {   // (order: sync_order_mu, held on entry and on return)
+    const int ms = present_hold_ms();
+    if (!ms || !blocked_n.load()) return;
+    burst_begin(0);
+    schedule();
+    burst_end();
+    update_blocked();
+    if (!blocked_n.load()) return;
+    const auto t0 = std::chrono::steady_clock::now(), until = t0 + std::chrono::milliseconds(ms);
+    st_ph_holds++;
+    bool met = false;
+    while (std::chrono::steady_clock::now() < until) {
+        order.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        order.lock();
+        burst_begin(0);   // (a signal from the CPU the thread that made it could not act on)
+        schedule();
+        burst_end();
+        update_blocked();
+        if (!blocked_n.load()) { met = true; break; }
+    }
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    st_ph_us += us;
+    (met ? st_ph_met : st_ph_timeouts)++;
+    static const bool log_forced = getenv("RX_VK_LOG_FORCED") && atoi(getenv("RX_VK_LOG_FORCED")) != 0;
+    if (log_forced || st_ph_holds.load() % 50 == 1)
+        logf("vk: present held %.2f ms for stopped work at t=%lld ns: %s (holds %lld, met %lld, timed out %lld, %.1f ms in all; "
+             "RX_VK_PRESENT_HOLD_MS %d)", us / 1000.0, (long long)prof_now(), met ? "its waits met" : "still stopped, forced",
+             (long long)st_ph_holds.load(), (long long)st_ph_met.load(), (long long)st_ph_timeouts.load(), st_ph_us.load() / 1000.0, ms);
+}
 void present(const nvn_tex* t, const int crop[4]) {
     present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     value_at_present.store(value_begun.load(std::memory_order_relaxed), std::memory_order_relaxed);   // (vk_present_value)
     if (!async_on()) {
         if (defer_main_replay_on()) drain_deferred_submits();
-        std::lock_guard order(sync_order_mu);
+        std::unique_lock order(sync_order_mu);
         if (sync_waits_on()) {
+            present_hold(order);
             drain(0);   // (the frame's work whole before it is shown)
             update_blocked();
             present_value = ++q_values;

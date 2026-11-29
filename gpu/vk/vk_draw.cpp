@@ -3195,6 +3195,8 @@ thread_local std::vector<PeekBind> peek_binds;   // (build_descriptors fills it 
 struct SkySums { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0, size = 0; };
 thread_local SkySums sky_sums;
 thread_local SkySums meter_out;   // (relink, RX_VK_METER_ZERO: where an exposure program's sums were bound)
+thread_local uint64_t sky_sums_guest = 0;    // (ReLink-R 0.0.15, RX_VK_SKY_LOG: the sky sums' window's guest address)
+thread_local uint64_t meter_out_guest = 0;   // (ReLink-R 0.0.15, RX_VK_METER_LOG: that block's guest address)
 // (ReLink-R 0.0.4, RX_VK_DISPATCH_HAZARDS, default 1, 0: off) A dispatch after other dispatches waited for all of them (a full
 // barrier: ~160 a frame in Castle Town, each a few microseconds of an idle GPU, more on a laptop's GPU held to low clocks). It now
 // waits only when it has to: when nothing but dispatches was recorded since the last barrier, on the same command buffer, and no
@@ -3216,6 +3218,14 @@ thread_local VkCommandBuffer hz_cmd = VK_NULL_HANDLE;
 std::atomic<int64_t> st_hz_skipped{0}, st_hz_kept{0};
 bool dispatch_hazards_on() {
     static const bool on = !getenv("RX_VK_DISPATCH_HAZARDS") || atoi(getenv("RX_VK_DISPATCH_HAZARDS")) != 0;
+    return on;
+}
+/// (ReLink-R 0.0.15) RX_VK_DISPATCH_HAZARDS_PAR=1: the same rule inside a parallel replay's segments. Every piece of the rule's state is the
+/// recording thread's own (hz_since, hz_cmd, hz_epoch_after, thread_work) and a skip needs the dispatches before on the SAME command buffer
+/// with nothing else recorded since, so a segment's first dispatch (a new command buffer) always keeps its barrier, exactly as in serial
+/// replay. The heavy areas record their big command buffers in segments, where every dispatch kept a full barrier. Off unless set
+bool dispatch_hazards_par_on() {
+    static const bool on = getenv("RX_VK_DISPATCH_HAZARDS_PAR") && atoi(getenv("RX_VK_DISPATCH_HAZARDS_PAR")) != 0;
     return on;
 }
 void hz_note(const VkDescriptorBufferInfo& bi, bool written) {
@@ -3302,7 +3312,7 @@ bool null_tex_wanted(const Stage& st, const Shader::TextureDescriptor& d) {
 void build_descriptors(const NvnState& s, const Program& p) {
     if (peek_prog(p.key)) peek_binds.clear();
     if (p.key == kSkySumsProgram || p.key == kSkyRgblProgram) sky_sums = {};   // (relink: bound again below)
-    if (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) meter_out = {};
+    if (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) meter_out = {}, meter_out_guest = 0;
     dw().reset();
     hz_build.clear();
     // (the exposure meter's and the sky light's programs have a buffer cleared right before them, after the barrier's place)
@@ -3434,12 +3444,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if ((p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && d.is_written && b && n == 0x1040) {
                     memory_meter_range(host->gpu_guest(base), n);
                     meter_out = SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)};
+                    meter_out_guest = host->gpu_guest(base);
                     if (fast_sync_part("RX_VK_METER_ZERO")) memory_no_late(host->gpu_guest(base), n);
                 }
                 // (relink) OoT's sky light accumulators: where they were bound, for the dispatch's reset (kSkySumsProgram)
                 if (((p.key == kSkySumsProgram && d.cbuf_offset == 0x20) || (p.key == kSkyRgblProgram && d.cbuf_offset == 0x30)) &&
                     d.cbuf_index == 0 && d.count == 1)
-                    sky_sums = b ? SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)} : SkySums{};
+                    sky_sums = b ? SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)} : SkySums{},
+                    sky_sums_guest = b ? host->gpu_guest(base) + (addr - base) : 0;
                 if (((p.key == kSkySumsProgram && d.cbuf_offset == 0x20) || (p.key == kSkyRgblProgram && d.cbuf_offset == 0x30)) &&
                     d.cbuf_index == 0 && d.count == 1 && b && !getenv("RX_VK_NO_SKY_ZERO"))
                     memory_no_late(host->gpu_guest(base) + (addr - base), std::min<uint64_t>(n - (addr - base), 0x100));
@@ -10454,7 +10466,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     // wgpu's own tracking, and MKW's compute chains read what the one before wrote)
     static const bool no_order = getenv("RX_VK_NO_DISPATCH_ORDER") != nullptr;
     {
-        const bool may_skip = dispatch_hazards_on() && !par_active.load(std::memory_order_relaxed) && cmd == hz_cmd &&
+        const bool may_skip = dispatch_hazards_on() && (!par_active.load(std::memory_order_relaxed) || dispatch_hazards_par_on()) && cmd == hz_cmd &&
                               thread_work == hz_epoch_after && hz_independent();
         if (work_since_barrier && !no_order && !may_skip) {
             full_barrier(cmd, "barrier (dispatch)");
@@ -10474,6 +10486,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         // GPU its zeros reach the mirror late, or a write-back lands over them first and the old sums come back: the next
         // frame's are added on top (twice the light). Cleared here right before each, as the sky light's below
         static const bool meter_zero = fast_sync_part("RX_VK_METER_ZERO");
+        if ((p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && meter_out_guest)   // (ReLink-R 0.0.15: RX_VK_METER_LOG)
+            memory_meter_dispatched(meter_out_guest, rec_value);
         if (meter_zero && (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && meter_out.buffer && meter_out.size >= 16 &&
             !(meter_out.offset & 3)) {
             vkCmdFillBuffer(cmd, meter_out.buffer, meter_out.offset, 16, 0);
@@ -10495,6 +10509,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         if (!off && !(at & 3) && at + n <= sky_sums.size) {
             vkCmdFillBuffer(cmd, sky_sums.buffer, sky_sums.offset + at, n, 0);
             full_barrier(cmd);
+            static const bool sky_log = getenv("RX_VK_SKY_LOG") != nullptr;   // (ReLink-R 0.0.15: where they are, for their reads)
+            if (sky_log && sky_sums_guest) memory_sky_note(sky_sums_guest + at, n, rec_value);
         } else if (!off) {
             static std::atomic<int> told{0};
             if (told++ < 4)

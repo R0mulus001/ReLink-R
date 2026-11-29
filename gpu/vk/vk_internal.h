@@ -134,6 +134,9 @@ uint64_t gpu_bind_stamp();
 /// mirrors goes back to guest memory (end, outside any pass, before the closing barrier)
 void memory_begin_submission();
 void memory_sync_mirrors_before_segments();   // (relink: vk_memory.cpp)
+/// (ReLink-R 0.0.14) the pre-sync's counts since the last call, and resets them: pools synced, of them with no dirty page,
+/// pages walked, dirty pages, ms in the clean pools' syncs, ms in the others'
+void memory_presync_stats(double* pools, double* clean, double* walked, double* dirty, double* clean_ms, double* dirty_ms);
 bool probe_on();                                // (relink: vk_draw.cpp, RX_VK_PROBE)
 bool probe_serial();
 void probe_dump_all(const char* why);
@@ -202,6 +205,13 @@ bool vk_rec_wait(uint64_t seq, uint32_t ms);  // (and a wait for one of its numb
 /// it; and whether guest is one
 void memory_meter_range(uint64_t guest, uint64_t size);
 bool memory_is_meter(uint64_t guest);
+/// (ReLink-R 0.0.15, RX_VK_METER_LOG) a meter program's dispatch into block guest, recorded in submission value; and at a read, the
+/// dispatches since the last read of it (taken: the count starts again) and the newest one's value
+void memory_meter_dispatched(uint64_t guest, uint64_t value);
+void memory_meter_take(uint64_t guest, int64_t* n, uint64_t* value);
+// (ReLink-R 0.0.15, RX_VK_SKY_LOG) the sky light's sums in guest memory, noted at their programs' dispatches, and their reads
+void memory_sky_note(uint64_t guest, uint32_t n, uint64_t value);
+bool memory_sky_find(uint64_t guest, uint64_t size, uint64_t* at, uint32_t* n, uint64_t* value);
 /// (relink) The game no longer held for the GPU's whole frame at its first submit. RX_VK_FAST_SYNC=1 turns
 /// on its four parts together; each has its own variable, which decides when it is set ("0": off):
 ///   RX_VK_METER_ZERO  the exposure meter's sums cleared on the GPU right before the programs that add to them

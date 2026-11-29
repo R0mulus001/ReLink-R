@@ -636,14 +636,18 @@ MENU_HINTS(hn_pad_layout, 0, "The Switch's order: A on the right, B at the botto
            "Bindings of your own, from the Controls page.")
 // (relink) Button prompts: the game's button font, made for the family and the bindings at the start (host/prompts.c)
 const char* tx_button_prompts(int v) {
-    static const char* t[] = {"Nintendo", "Xbox", "PlayStation"};
-    return t[std::clamp(v, 0, 2)];
+    static const char* t[] = {"Nintendo", "Xbox", "PlayStation", "Keyboard", "Auto"};   // (ReLink-R 0.0.14: 3, 4)
+    return t[std::clamp(v, 0, 4)];
 }
 MENU_HINTS(hn_button_prompts, 0, "The game's own: the Switch's letters.",
            "A, B, X, Y, LB, RB, LT, RT, Menu and View, drawn by ReLink, the faded letters around the HUD's action button "
            "too. The ocarina's notes keep the Switch's.",
            "Cross, circle, square, triangle, L1, R1, L2, R2, Options and Create, drawn by ReLink, the faded letters around "
-           "the HUD's action button too. The ocarina's notes keep the Switch's.")
+           "the HUD's action button too. The ocarina's notes keep the Switch's.",
+           "The key or mouse button bound to each button on the Controls page, in texts, hints and menus (Kenney's key "
+           "pictures). The HUD's faded letters and the ocarina's notes keep the Switch's.",
+           "The device you use: the keyboard's keys while you play with it, the game's own letters while you use a "
+           "controller, switching as you go (a prompt on screen changes when the game shows it again).")
 
 // (relink) The keys ReLink's own keyboard actions can take (Menu key, Screenshot key, Fullscreen key), by index: kept in
 // relink_options.ini as these indexes: the list must not change (None is its length). F1 opens the menu too while no other of these rows is F1 (keyboards without Insert)
@@ -782,11 +786,13 @@ Row rows[] = {
      nullptr, false, true},
     {TAB_CONTROLS, "Layout preset", &opts.pad_layout, 0, 3, 1, tx_pad_layout,
      "Which face button is which. Binding one yourself on the Controls page makes it Custom.", hn_pad_layout},
-    {TAB_CONTROLS, "Button prompts", &opts.button_prompts, 0, 2, 1, tx_button_prompts,   // (relink: host/prompts.c)
+    {TAB_CONTROLS, "Button prompts", &opts.button_prompts, 0, 4, 1, tx_button_prompts,   // (relink: host/prompts.c)
      "The buttons the game's prompts show. They follow the Layout preset and your own bindings. Applies the next time the "
      "game starts.", hn_button_prompts, true, true},
     {TAB_CONTROLS, "Controls", nullptr, 0, 0, 0, nullptr,   // (relink: opens its page)
      "Which gamepad button and which keys press each of the Switch's buttons."},
+    {TAB_CONTROLS, "Keyboard & mouse map", nullptr, 0, 0, 0, nullptr,   // (ReLink-R 0.0.15: the Controls page's map view)
+     "Your keyboard and mouse as a picture: which key or mouse button presses each of the Switch's buttons, and ReLink-R's own keys."},
     {TAB_GAMEPLAY, "Quit game", nullptr, 0, 0, 0, nullptr,   // (relink, issue 32: asks first, then closes the game)
      "Closes the game, as closing its window does. Your settings are kept; progress since your last save is not."},
     {TAB_GAMEPLAY, "Cheats", nullptr, 0, 0, 0, nullptr,
@@ -972,6 +978,7 @@ const char* row_group(int i, int* place) {
         {"Menu look", "MORE", 4}, {"Quit game", "MORE", 4}, {"Cheats", "MORE", 4},
         {"Controller in background", "PAD", 0}, {"Rumble strength", "PAD", 0}, {"Left stick dead zone", "PAD", 0},
         {"Right stick dead zone", "PAD", 0}, {"Layout preset", "PAD", 0}, {"Button prompts", "PAD", 0}, {"Controls", "PAD", 0},
+        {"Keyboard & mouse map", "PAD", 0},
         {"Mouse camera", "MOUSE", 1}, {"Mouse sensitivity", "MOUSE", 1}, {"Invert mouse vertical", "MOUSE", 1},
         {"Invert camera X", "CAMERA", 2}, {"Invert camera Y", "CAMERA", 2},
         {"Motion controls", "MOTION", 3}, {"Motion sensitivity X", "MOTION", 3}, {"Motion sensitivity Y", "MOTION", 3},
@@ -1012,7 +1019,11 @@ std::atomic<bool> open_now{false};
 bool menu_refresh = false;
 // (relink) the mouse (menu_tick): the tab under the cursor (-1 none); the slider held with the left button (its row in
 // the tab, -1 none)
-int hover_tab = -1;
+int hover_tab = -1;   // (TAB_COUNT, TAB_COUNT + 1: the tab strip's end chips, the previous and the next tab)
+// (ReLink-R 0.0.15, HeyListen's prompt bar) the device the menu's own prompts show, one at a time: 1 the keyboard (and mouse),
+// 2 a controller; the last that pressed something while the menu is open, Auto prompts' device in use before that
+int menu_dev = 1;
+bool menu_dev_chosen = false;   // (something was pressed in the menu: Auto's device no longer decides)
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
 bool is_slider(const Row& r) { return r.value == &opts.sharpness || r.value == &opts.up_sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume; }
@@ -1831,6 +1842,7 @@ int& opt_scroll = opt_sc.px;   // (how far the rows are scrolled up, in pixels, 
 /// Where paint_options put each part, in the menu's pixels (the mouse: menu_tick)
 struct OptHit {
     int tab_l[TAB_COUNT] = {}, tab_r[TAB_COUNT] = {}, tabs_bottom = 0;
+    int chip_l[2] = {}, chip_r[2] = {};   // (ReLink-R 0.0.15: the strip's end chips, the previous and the next tab)
     int body_top = 0, body_bottom = 0;            // (the rows' visible band)
     int rows = 0, row_top[kRows] = {}, row_bottom[kRows] = {};
     int kind[kRows] = {};                         // (0 a list, 1 a switch, 2 choices, 3 a slider, 4 a page)
@@ -1857,7 +1869,7 @@ int opt_help_most(float u) {
     HDC dc = CreateCompatibleDC(nullptr);
     HFONT f = cart::face(13 * u, 0);
     HGDIOBJ old = SelectObject(dc, f);
-    const int width = (int)((680 - 20 - 20 - 24) * u);
+    const int width = (int)((360 - 40 - 14) * u);   // (ReLink-R 0.0.14: the pane's text, kOptPaneW less its margins and the hint's bar)
     int most = 0;
     for (const Row& r : rows) {
         int hint = 0;
@@ -1870,6 +1882,9 @@ int opt_help_most(float u) {
 }
 // (the frame's sizes, in its pixels at 720 lines)
 constexpr float kOptW = 680, kOptTop = 22, kOptTabH = 36, kOptRowH = 32, kOptHeadH = 24, kOptFootH = 36, kOptPendH = 34;
+// (ReLink-R 0.0.14, Longshot's settings layout in ReLink-R's colours) what the selected row does, in a pane of its own beside the
+// rows (Longshot's right-hand panel), not in a box under them: the rows keep their column, its width and every place a click finds
+constexpr float kOptPaneW = 360, kOptPaneGap = 12;
 /// The rows' height on tab t, the selected row's text left out
 float opt_rows_h(int t) {
     float hh = 0;
@@ -1894,8 +1909,11 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     // the shell and the label (the corners outside it black: see-through, menu_bmp is keyed)
     startup_gdi::fill(dc, 0, 0, W, H, RGB(0, 0, 0));
     startup_gdi::round_rect(dc, 0, 0, W, H, P(14), kShell);
-    const int lx = P(10), lw = W - 2 * lx, ly = P(kOptTop), lh = H - ly - P(12);
+    // (ReLink-R 0.0.14) the rows' column as before (kOptW wide), the description's pane at its right, the buttons' bar under both
+    const int lx = P(10), lw = P(kOptW) - 2 * lx, ly = P(kOptTop), lh = H - ly - P(12) - P(kOptFootH);
+    const int pane_x = lx + lw + P(kOptPaneGap), pane_w = W - pane_x - lx;
     startup_gdi::round_rect(dc, lx, ly, lw, lh, P(9), kLabel);
+    startup_gdi::round_rect(dc, pane_x, ly + P(kOptTabH), pane_w, lh - P(kOptTabH), P(9), kLabel);
     // (ReLink-R 0.0.3, the drafts) the name in the shell's band over the label, the logo's sword beside it
     if (paint_bits) {
         GdiFlush();   // (what GDI has drawn first: the sword's pixels go over it)
@@ -1917,11 +1935,27 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     // each keeps the place and width it had as a strip (the shown one wider), so what a click finds is unchanged
     static const char* const titles[TAB_COUNT] = {"Graphics", "Gameplay", "Controls"};
     const float units = 1.3f + (TAB_COUNT - 1);
-    int x = lx;
+    // (ReLink-R 0.0.15, HeyListen's tab strip) the previous and the next tab's key at the strip's ends: Q and E, or LB and RB
+    const int chip_w = P(32), tabs_l = lx + chip_w + P(6), tabs_w = lw - 2 * (chip_w + P(6));
+    {
+        HFONT f = face(11.5f * u, 2);
+        HGDIOBJ was = SelectObject(dc, f);
+        const char* const chip_t[2] = {menu_dev == 2 ? "LB" : "Q", menu_dev == 2 ? "RB" : "E"};
+        const int ct = ly + P(9), chh = P(kOptTabH) - P(16);
+        for (int i = 0; i < 2; i++) {
+            const int cx = i ? lx + lw - chip_w - P(2) : lx + P(2);
+            startup_gdi::round_rect(dc, cx, ct, chip_w, chh, P(6), hover_tab == TAB_COUNT + i ? kRule : mix(kLabel, kRule, 0.55f));
+            SetTextColor(dc, hover_tab == TAB_COUNT + i ? kInk : kSoft);
+            TextOutA(dc, cx + (chip_w - text_w(dc, chip_t[i])) / 2, ct + (chh - text_h(dc)) / 2, chip_t[i], (int)strlen(chip_t[i]));
+            opt_hit.chip_l[i] = cx, opt_hit.chip_r[i] = cx + chip_w;
+        }
+        SelectObject(dc, was), DeleteObject(f);
+    }
+    int x = tabs_l;
     for (int t = 0; t < TAB_COUNT; t++) {
         const bool on = t == cur_tab;
-        const int tw = (int)std::lround((float)(lw - P(3) * (TAB_COUNT - 1)) * (on ? 1.3f : 1.0f) / units);
-        const int right = t == TAB_COUNT - 1 ? lx + lw : x + tw;
+        const int tw = (int)std::lround((float)(tabs_w - P(3) * (TAB_COUNT - 1)) * (on ? 1.3f : 1.0f) / units);
+        const int right = t == TAB_COUNT - 1 ? tabs_l + tabs_w : x + tw;
         const int pt = ly + P(5), ph = P(kOptTabH) - P(8);
         if (on || hover_tab == t) startup_gdi::round_rect(dc, x + P(4), pt, right - x - P(8), ph, P(10), on ? RGB(0x26, 0x22, 0x52) : mix(kLabel, RGB(0x26, 0x22, 0x52), 0.5f));
         HFONT f = face(15 * u, 1);
@@ -1934,18 +1968,26 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     }
     opt_hit.tabs_bottom = ly + P(kOptTabH);
     startup_gdi::fill(dc, lx, ly + P(kOptTabH), lw, P(9), kLabel);   // (the label again under the strips' round bottoms)
+    {   // (ReLink-R 0.0.14) the version at the top's right, over the pane
+        HFONT vf = face(12 * u, 0);
+        HGDIOBJ was = SelectObject(dc, vf);
+        SetTextColor(dc, kFaint);
+        const std::string ver = version_text(RELINK_VERSION);
+        TextOutA(dc, W - lx - P(8) - text_w(dc, ver), ly + (P(kOptTabH) - text_h(dc)) / 2, ver.c_str(), (int)ver.size());
+        SelectObject(dc, was), DeleteObject(vf);
+    }
     // the bottom: what the selected row does, the restart line when one is pending, then the buttons
     const bool pending = restart_pending() != 0;
-    const int foot_top = ly + lh - P(kOptFootH), pend_top = foot_top - (pending ? P(kOptPendH) : 0);
-    const int help_top = pend_top - opt_help_box;
-    startup_gdi::fill(dc, lx, foot_top, lw, std::max(1, P(1)), kRule);
+    const int foot_top = ly + lh;   // (ReLink-R 0.0.14: the buttons' bar, under the column and the pane)
+    const int help_top = foot_top - P(6);   // (the rows go down to the bar: what the selected one does is in the pane)
     HFONT small = face(12.5f * u, 1);
     HGDIOBJ old = SelectObject(dc, small);
-    if (pending) {
-        startup_gdi::round_rect(dc, lx + P(12), pend_top + P(3), lw - P(24), P(kOptPendH) - P(8), P(8), kTag);
+    if (pending) {   // (the restart line: at the pane's foot)
+        const int pend_top = foot_top - P(kOptPendH) - P(8);
+        startup_gdi::round_rect(dc, pane_x + P(10), pend_top + P(3), pane_w - P(20), P(kOptPendH) - P(8), P(8), kTag);
         SetTextColor(dc, cart::kTagInk);
-        const std::string line = restart_line(dc, lw - P(48)) + " (when the menu closes)";
-        TextOutA(dc, lx + P(24), pend_top + P(3) + (P(kOptPendH) - P(8) - text_h(dc)) / 2, line.c_str(), (int)line.size());
+        const std::string line = restart_line(dc, pane_w - P(44)) + " (when it closes)";
+        TextOutA(dc, pane_x + P(20), pend_top + P(3) + (P(kOptPendH) - P(8) - text_h(dc)) / 2, line.c_str(), (int)line.size());
     }
     // the rows
     const int body_l = lx + P(10), body_r = lx + lw - P(10);
@@ -1954,7 +1996,7 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     HFONT name_f = face(15 * u, 0), name_b = face(15 * u, 2), value_f = face(14 * u, 0), chip_f = face(13 * u, 0),
           chip_b = face(13 * u, 2), head_f = face(10.5f * u, 2), help_f = face(13 * u, 0), tag_f = face(9.5f * u, 2);
     const int n = tab_row_count(cur_tab), sel = tab_selected[cur_tab];
-    const int help_w = body_r - body_l - P(24);
+    const int help_w = pane_w - P(40);   // (ReLink-R 0.0.14: in the pane)
     SelectObject(dc, help_f);
     const Row& selected = rows[tab_row_to_global(cur_tab, sel)];
     // (the rows' places, all one height; scrolled so the selected one shows when they do not all fit)
@@ -1982,18 +2024,22 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
         if (head_at[k] >= 0) {
             int place = 0;
             SelectObject(dc, head_f);
-            SetTextColor(dc, kFaint);
-            startup_gdi::spaced(dc, row_group(gi, &place), body_l + P(12), body_top + head_at[k] - opt_scroll + P(10), P(2.5f), false);
+            SetTextColor(dc, kYellow);   // (ReLink-R 0.0.14: the heading in the accent, a rule after it)
+            const char* g = row_group(gi, &place);
+            const int hy = body_top + head_at[k] - opt_scroll + P(10);
+            startup_gdi::spaced(dc, g, body_l + P(6), hy, P(2.5f), false);
+            const int gx = body_l + P(6) + text_w(dc, g) + P(2.5f) * (int)strlen(g) + P(10);
+            if (gx < body_r - P(6)) startup_gdi::fill(dc, gx, hy + text_h(dc) / 2, body_r - P(6) - gx, std::max(1, P(1)), kRule);
         }
         const int top = body_top + top_at[k] - opt_scroll, rh = P(kOptRowH);
         opt_hit.row_top[k] = top, opt_hit.row_bottom[k] = top + rh;
-        if (on) {
-            startup_gdi::round_rect(dc, body_l, top + P(2), body_r - body_l, rh - P(3), P(10), look.edge);
-            startup_gdi::round_rect(dc, body_l + std::max(1, P(1.5f)), top + P(2) + std::max(1, P(1.5f)),
-                                    body_r - body_l - 2 * std::max(1, P(1.5f)), rh - P(3) - 2 * std::max(1, P(1.5f)), P(9), look.tint);
-        } else {
-            const bool next_heads = k + 1 < n && head_at[k + 1] >= 0;
-            if (k + 1 < n && k + 1 != sel && !next_heads) startup_gdi::fill(dc, body_l + P(4), top + rh - 1, body_r - body_l - P(8), std::max(1, P(1)), kRule);
+        {   // (ReLink-R 0.0.14) each row a card: its edge, its face, and its control's field (the right half, darker)
+            const int b = std::max(1, P(1)), ct = top + P(2), chh = rh - P(4);
+            startup_gdi::round_rect(dc, body_l, ct, body_r - body_l, chh, P(7), on ? look.edge : kRule);
+            startup_gdi::round_rect(dc, body_l + b, ct + b, body_r - body_l - 2 * b, chh - 2 * b, P(6), on ? look.tint : kGroove);
+            const int fl = body_l + (body_r - body_l) * 52 / 100;
+            startup_gdi::round_rect(dc, fl, ct + b + P(2), body_r - b - P(2) - fl, chh - 2 * b - P(4), P(5),
+                                    on ? mix(look.tint, kShell, 0.35f) : mix(kGroove, kShell, 0.45f));
         }
         const int mid = top + P(kOptRowH) / 2 + P(1);
         // the name, then its restart tag
@@ -2091,23 +2137,32 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     }
     SelectClipRgn(dc, nullptr);
     DeleteObject(clip);
-    {   // what the selected row does, and the line on its value: in its box, a bar of the tab's colour at its left
-        startup_gdi::fill(dc, body_l + P(4), help_top + P(2), body_r - body_l - P(8), std::max(1, P(1)), kRule);
-        startup_gdi::round_rect(dc, body_l + P(6), help_top + P(12), P(3), opt_help_box - P(20), P(1.5f), look.strip);
+    {   // (ReLink-R 0.0.14, Longshot's right-hand panel) the selected row's name, what it does, and the line on its value
+        const int px = pane_x + P(20);
+        int py = ly + P(kOptTabH) + P(18);
+        SelectObject(dc, name_b);
+        SetTextColor(dc, kInk);
+        TextOutA(dc, px, py, selected.name, (int)strlen(selected.name));
+        py += text_h(dc) + P(12);
         SelectObject(dc, help_f);
         SetTextColor(dc, kHelp);
-        const int hy = help_top + P(10);
-        const int about = wrap_help(dc, selected.help, help_w, body_l + P(18), hy, true);
+        const int about = wrap_help(dc, selected.help, help_w, px, py, true);
         if (const char* hint = selected.value && selected.hint ? selected.hint(*selected.value, -1) : nullptr) {
+            const int hy = py + about + P(12);
             SetTextColor(dc, kSoft);
-            wrap_help(dc, hint, help_w, body_l + P(18), hy + about + P(4), true);
+            const int hh = wrap_help(dc, hint, help_w - P(14), px + P(14), hy, true);
+            startup_gdi::round_rect(dc, px, hy, P(3), std::max(P(12), hh), P(1.5f), look.strip);
         }
     }
     scroll_bar(dc, opt_sc, body_r + P(2), u, look.strip);   // (more above or below: the bar on the right)
-    // the buttons: what the selected row's buttons do, Back, the tabs, the version
+    // the buttons: what the selected row's buttons do, Back, the tabs (ReLink-R 0.0.14: the bar under the column and the pane,
+    // its pad buttons at the left and the keys at the right, as key caps)
     SelectObject(dc, small);
-    const int fy = foot_top + P(kOptFootH) / 2;
+    const int fy = foot_top + P(kOptFootH) / 2 + P(2);
     int fx = lx + P(16);
+    // (ReLink-R 0.0.15, HeyListen's prompt bar) one device's prompts at a time, the one in use: the keyboard's keys as key caps,
+    // or the controller's buttons; what the selected row's confirm does first, then Change, Choose, the tabs and Close
+    const int skind = row_kind(selected);
     const auto glyph = [&](const char* letter, COLORREF c) {
         const int d = P(19);
         startup_gdi::round_rect(dc, fx, fy - d / 2, d, d, d / 2, c);
@@ -2115,38 +2170,59 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
         TextOutA(dc, fx + (d - text_w(dc, letter)) / 2, fy - text_h(dc) / 2, letter, (int)strlen(letter));
         fx += d + P(6);
     };
+    const int ch = P(20), ar = P(8);
+    const auto keycap = [&](const char* word) {   // (a key cap with its word)
+        const int cw = std::max(ch, text_w(dc, word) + P(12));
+        startup_gdi::round_rect(dc, fx, fy - ch / 2, cw, ch, P(4), kInk);
+        SetTextColor(dc, kShell);
+        TextOutA(dc, fx + (cw - text_w(dc, word)) / 2, fy - text_h(dc) / 2, word, (int)strlen(word));
+        fx += cw + P(6);
+    };
+    const auto arrows = [&](bool updown, bool pad) {   // (two caps with an arrow in each; a controller's: the D-pad's two arrows)
+        for (int a = 0; a < 2; a++) {
+            const int cx = fx + ch / 2;
+            if (pad) startup_gdi::round_rect(dc, fx + P(3), fy - ch / 2 + P(3), ch - P(6), ch - P(6), P(3), kFaint);
+            else startup_gdi::round_rect(dc, fx, fy - ch / 2, ch, ch, P(4), kInk);
+            const COLORREF ink = pad ? RGB(255, 255, 255) : kShell;
+            if (!updown) cart::triangle(dc, cx, fy, ar, a ? 1 : -1, ink);
+            else if (!a) cart::triangle(dc, cx, fy, ar, 0, ink);
+            else for (int i = 0; i <= ar / 2; i++) startup_gdi::fill(dc, cx - (ar / 2 - i), fy - ar / 4 + i, 2 * (ar / 2 - i) + 1, 1, ink);
+            fx += ch + P(3);
+        }
+        fx += P(3);
+    };
     const auto say = [&](const char* t) {
         SetTextColor(dc, kHelp);
         TextOutA(dc, fx, fy - text_h(dc) / 2, t, (int)strlen(t));
         fx += text_w(dc, t) + P(20);
     };
-    const int skind = row_kind(selected);
-    if (skind == 4 || skind == 1) glyph("A", kBlue), say(skind == 4 ? "Open" : "Switch");
-    else {
-        cart::triangle(dc, fx + P(5), fy, P(10), -1, kYellow), cart::triangle(dc, fx + P(17), fy, P(10), 1, kYellow);
-        fx += P(28);
-        say("Change");
+    const bool pad = menu_dev == 2;
+    if (skind == 4 || skind == 1) {
+        if (pad) glyph("A", kBlue);
+        else keycap("Enter");
+        say(skind == 4 ? "Open" : "Switch");
     }
-    glyph("B", kGreen), say("Back");
-    {   // (the tabs: the bumpers, Q and E)
+    if (skind != 4) arrows(false, pad), say("Change");
+    arrows(true, pad), say("Choose");
+    if (pad) {
         const char* t = "LB RB";
         const int tw = text_w(dc, t) + P(10), th = P(19);
         startup_gdi::round_rect(dc, fx, fy - th / 2, tw, th, P(5), kFaint);
         SetTextColor(dc, RGB(255, 255, 255));
         TextOutA(dc, fx + P(5), fy - text_h(dc) / 2, t, (int)strlen(t));
         fx += tw + P(6);
-        say("Tabs");
-    }
-    SetTextColor(dc, kFaint);
-    const std::string ver = version_text(RELINK_VERSION);
-    if (fx + text_w(dc, ver) < lx + lw - P(16)) TextOutA(dc, lx + lw - P(16) - text_w(dc, ver), fy - text_h(dc) / 2, ver.c_str(), (int)ver.size());
-    SelectObject(dc, old);
+    } else keycap("Q"), fx -= P(3), keycap("E");
+    say("Tabs");
+    if (pad) glyph("B", kGreen);
+    else keycap("Esc");
+    say("Close");
+    SelectObject(dc, old);   // (ReLink-R 0.0.14: the version is at the top's right)
     for (HFONT f : {small, name_f, name_b, value_f, chip_f, chip_b, head_f, help_f, tag_f}) DeleteObject(f);
 }
 /// The options page's size at a window of w x h: the frame at the scale that fits, as tall as its longest tab with the
 /// tallest text open, or the window's height less a margin (the rows scroll then)
 void options_size(uint32_t w, uint32_t h, uint32_t* mw, uint32_t* mh) {
-    float u = std::min((float)h / 720.0f, ((float)w - 32.0f) / kOptW);
+    float u = std::min((float)h / 720.0f, ((float)w - 32.0f) / (kOptW + kOptPaneW + kOptPaneGap));   // (ReLink-R 0.0.14: the pane)
     u = std::clamp(u, 0.6f, 4.0f);
     static float measured_at = -1;
     static int help_most = 0;
@@ -2156,8 +2232,11 @@ void options_size(uint32_t w, uint32_t h, uint32_t* mw, uint32_t* mh) {
     float rows_h = 0;
     for (int t = 0; t < TAB_COUNT; t++) rows_h = std::max(rows_h, opt_rows_h(t));
     const float pend = restart_pending() ? kOptPendH : 0;
-    const float full = (kOptTop + kOptTabH + 6 + rows_h + 4 + pend + kOptFootH + 12) * u + (float)opt_help_box;
-    *mw = (uint32_t)std::lround(kOptW * u);
+    // (ReLink-R 0.0.14) the rows' height, or the pane's (the name, the longest text, the restart line), whichever is more
+    const float rows_full = (kOptTop + kOptTabH + 6 + rows_h + 6 + kOptFootH + 12) * u;
+    const float pane_full = (kOptTop + kOptTabH + 18 + 40 + 12 + pend + 8 + kOptFootH + 12) * u + (float)opt_help_box;
+    const float full = std::max(rows_full, pane_full);
+    *mw = (uint32_t)std::lround((kOptW + kOptPaneW + kOptPaneGap) * u);
     *mh = (uint32_t)std::min(full, (float)h - 16.0f * u);
 }
 
@@ -2567,7 +2646,7 @@ void paint_list(HDC dc, uint32_t w, uint32_t h, bool inv) {
         fx += P(28);
         say("Section");
     } else glyph("LB RB", kFaint, false), say("Section");
-    glyph("B", kGreen, true), say("Back");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, name_f, name_b, value_f, chip_b, head_f, help_f, tag_f}) DeleteObject(f);
 }
@@ -2783,7 +2862,7 @@ void paint_travel_cart(HDC dc, uint32_t w, uint32_t h) {
     say("Area");
     glyph("X", kFaint, true), say("Child / Adult");
     glyph("Y", kYellow, true), say("Picture again");
-    glyph("B", kGreen, true), say("Back");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, chip_b, chip_f, name_f, name_b, head_f, help_f, big, go_f}) DeleteObject(f);
 }
@@ -2831,7 +2910,294 @@ struct ControlsHit {
 int& controls_scroll = controls_sc.px;
 constexpr float kCtlPadX = 250, kCtlKeyX = 455, kCtlHelpH = 58;
 
+// ---- (ReLink-R 0.0.15) the Controls page's Keyboard & mouse view: the keyboard and the mouse as drawings, every key and mouse
+// button bound to one of the Switch's buttons filled in its group's colour with that button's name, ReLink-R's own keys in
+// yellow; read from the bindings at each paint, so a new binding on the Buttons view shows here at once. Tab (or LB / RB, Q / E)
+// switches between the two views; Enter goes to the Buttons view, a click on a bound key to its binding there ----
+int ctl_view = 0;   // (0 the Buttons list, 1 the Keyboard & mouse map)
+int kbm_hotkey(int index) { return index >= 0 && index < kHotkeyNone ? kHotkeys[index] : 0; }   // (as hotkey_vk)
+struct KbmKey { int vk; const char* label; float w; };   // (w: key units; vk -1: a gap, 0: a key nothing can bind)
+struct KbmHitKey { int vk, l, t, r, b; };
+std::vector<KbmHitKey> kbm_hit;
+int kbm_group(int i) {   // (a control's colour group: as control_group's headings)
+    return i < 4 ? 0 : i < 8 ? 1 : i < 12 ? 2 : i < 16 ? 3 : i < 20 ? 4 : 5;
+}
+const char* kbm_short(int i) {
+    static const char* const t[] = {"A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "LS", "RS", "D-Up", "D-Dn",
+                                    "D-Lt", "D-Rt", "Fwd", "Back", "Left", "Right", "C-Up", "C-Dn", "C-Lt", "C-Rt"};
+    return i >= 0 && i < (int)std::size(t) ? t[i] : "?";
+}
+COLORREF kbm_colour(int g) {   // (ReLink-R's night palette; 6: ReLink-R's own keys)
+    using namespace cart;
+    switch (g) {
+    case 0: return kBlue;
+    case 1: return mix(kBlue, kInk, 0.45f);
+    case 2: return mix(kBlue, RGB(0xE0, 0x70, 0xA8), 0.65f);   // (an orchid, apart from the face buttons' violet)
+    case 3: return mix(kYellow, kBlue, 0.55f);
+    case 4: return kGreen;
+    case 5: return mix(kGreen, kBlue, 0.5f);
+    }
+    return kYellow;
+}
+bool kbm_dark_text(int g) { return g == 1 || g == 4 || g == 6; }
+const char* const kKbmGroupName[7] = {"Face buttons", "Shoulders", "Plus, Minus, sticks", "D-pad", "Move", "Camera", "ReLink-R keys"};
+/// What each key and mouse button does now: the controls bound to it (their index) and ReLink-R's own keys (their word)
+struct KbmUse { std::vector<int> controls; std::string own; };
+std::map<int, KbmUse> kbm_uses() {
+    std::map<int, KbmUse> m;
+    if (can_bind())
+        for (int i = 0; i < kControls; i++)
+            for (int k = 0; k < 2; k++)
+                if (const int vk = host->binding(HOS_BIND_KEY, controls[i].button, k)) {
+                    auto& c = m[vk].controls;
+                    if (std::find(c.begin(), c.end(), i) == c.end()) c.push_back(i);
+                }
+    const auto own = [&m](int vk, const char* w) {
+        if (!vk) return;
+        std::string& o = m[vk].own;
+        if (o.empty()) o = w;
+    };
+    own(kbm_hotkey(opts.key_menu), "Menu");
+    if (kbm_hotkey(opts.key_shot) != VK_F1 && kbm_hotkey(opts.key_full) != VK_F1) own(VK_F1, "Menu");
+    own(kbm_hotkey(opts.key_shot), "Shot");
+    own(kbm_hotkey(opts.key_full), "Full");
+    own(VK_ESCAPE, "Free");
+    own(VK_OEM_MINUS, "Sens-");
+    own(VK_OEM_PLUS, "Sens+");
+    return m;
+}
+/// A key's look: its group (-1 nothing on it) and the word on it
+int kbm_use_of(const std::map<int, KbmUse>& uses, int vk, std::string& word) {
+    word.clear();
+    const auto it = vk > 0 ? uses.find(vk) : uses.end();
+    if (it == uses.end()) return -1;
+    if (!it->second.controls.empty()) {
+        word = kbm_short(it->second.controls[0]);
+        if (it->second.controls.size() > 1) word += "+";
+        return kbm_group(it->second.controls[0]);
+    }
+    if (!it->second.own.empty()) return word = it->second.own, 6;
+    return -1;
+}
+void paint_kbm_map(HDC dc, uint32_t w, uint32_t h) {
+    using namespace cart;
+    const float u = opt_u;
+    const auto P = [u](float v) { return (int)std::lround(v * u); };
+    const int W = (int)w, H = (int)h;
+    const TabLook& look = kTabs[2];
+    SetBkMode(dc, TRANSPARENT);
+    startup_gdi::fill(dc, 0, 0, W, H, RGB(0, 0, 0));
+    startup_gdi::round_rect(dc, 0, 0, W, H, P(14), kShell);
+    const int lx = P(10), lw = W - 2 * lx, ly = P(kOptTop), lh = H - ly - P(12);
+    startup_gdi::round_rect(dc, lx, ly, lw, lh, P(9), kLabel);
+    HFONT strip_f = face(17 * u, 3), small = face(12.5f * u, 1), head_f = face(10.5f * u, 2), help_f = face(13 * u, 0),
+          cap_f = face(9.5f * u, 1), use_f = face(12 * u, 3), use_s = face(9.5f * u, 3), leg_f = face(12.5f * u, 1),
+          mouse_f = face(12.5f * u, 0), mouse_b = face(12.5f * u, 2);
+    HGDIOBJ old = SelectObject(dc, strip_f);
+    const int sw = text_w(dc, "Controls") + P(28), mid_top = ly + P(kOptTabH) / 2;
+    startup_gdi::round_rect(dc, lx, ly, sw, P(kOptTabH) + P(9), P(9), look.strip);
+    startup_gdi::fill(dc, lx, ly + P(kOptTabH), sw, P(9), kLabel);
+    SetTextColor(dc, look.on);
+    TextOutA(dc, lx + P(14), mid_top - text_h(dc) / 2, "Controls", 8);
+    SelectObject(dc, small);
+    SetTextColor(dc, kFaint);
+    const char* from = "Controls  >  Keyboard & mouse";
+    TextOutA(dc, lx + sw + P(12), mid_top - text_h(dc) / 2, from, (int)strlen(from));
+    const std::map<int, KbmUse> uses = kbm_uses();
+    std::vector<int> drawn;   // (the keys the drawing has: the rest are listed under it)
+    kbm_hit.clear();
+    const int body_l = lx + P(16), body_r = lx + lw - P(16);
+    const int foot_top = ly + lh - P(kOptFootH), help_top = foot_top - P(kCtlHelpH);
+    // the keyboard: 15 units, a gap, the navigation block's 3; the mouse at the right
+    // the keyboard: 15 units, a gap, the navigation block's 3, the page's whole width; the mouse and the lists under it
+    const float kb_units = 15.0f + 0.4f + 3.0f;
+    const float unit = std::min((float)(body_r - body_l) / kb_units, 60.0f * u);
+    const int kx0 = body_l, ky0 = ly + P(kOptTabH) + P(26);
+    const COLORREF blank = mix(kLabel, kRule, 0.55f);
+    const auto cap = [&](int vk, const char* label, int x, int y, int kw, int kh, int r, bool centre_label) {
+        std::string word;
+        const int g = kbm_use_of(uses, vk, word);
+        startup_gdi::round_rect(dc, x, y, kw, kh, r, g >= 0 ? kbm_colour(g) : kRule);
+        if (g < 0) startup_gdi::round_rect(dc, x + 1, y + 1, kw - 2, kh - 2, std::max(1, r - 1), blank);
+        const COLORREF ink = g >= 0 ? (kbm_dark_text(g) ? kOnYellow : RGB(255, 255, 255)) : vk ? kFaint : kOff;
+        SelectObject(dc, cap_f);
+        SetTextColor(dc, ink);
+        TextOutA(dc, centre_label ? x + (kw - text_w(dc, label)) / 2 : x + P(4), y + P(2), label, (int)strlen(label));
+        if (!word.empty()) {
+            SelectObject(dc, use_f);
+            if (text_w(dc, word) > kw - P(5)) SelectObject(dc, use_s);   // (a long word on a small key: smaller)
+            const int tw = text_w(dc, word);
+            TextOutA(dc, x + std::max(P(2), (kw - tw) / 2), y + kh - text_h(dc) - P(3), word.c_str(), (int)word.size());
+        }
+        if (vk > 0) drawn.push_back(vk), kbm_hit.push_back({vk, x, y, x + kw, y + kh});
+    };
+    const auto row = [&](float uy, std::initializer_list<KbmKey> keys, float ux = 0) {
+        for (const KbmKey& k : keys) {
+            if (k.vk >= 0 && k.label) {
+                const int x = kx0 + (int)std::lround(ux * unit), y = ky0 + (int)std::lround(uy * unit);
+                cap(k.vk, k.label, x, y, (int)std::lround(k.w * unit) - P(3), (int)std::lround(unit) - P(3), P(5), false);
+            }
+            ux += k.w;
+        }
+    };
+    const KbmKey gap{-1, nullptr, 0.5f};
+    row(0, {{VK_ESCAPE, "Esc", 1}, {-1, nullptr, 1}, {VK_F1, "F1", 1}, {VK_F2, "F2", 1}, {VK_F3, "F3", 1}, {VK_F4, "F4", 1}, gap,
+            {VK_F5, "F5", 1}, {VK_F6, "F6", 1}, {VK_F7, "F7", 1}, {VK_F8, "F8", 1}, gap, {VK_F9, "F9", 1}, {VK_F10, "F10", 1},
+            {VK_F11, "F11", 1}, {VK_F12, "F12", 1}});
+    const float r1 = 1.3f;
+    row(r1, {{VK_OEM_3, "`", 1}, {'1', "1", 1}, {'2', "2", 1}, {'3', "3", 1}, {'4', "4", 1}, {'5', "5", 1}, {'6', "6", 1},
+             {'7', "7", 1}, {'8', "8", 1}, {'9', "9", 1}, {'0', "0", 1}, {VK_OEM_MINUS, "-", 1}, {VK_OEM_PLUS, "=", 1},
+             {VK_BACK, "Backspace", 2}});
+    row(r1 + 1, {{VK_TAB, "Tab", 1.5f}, {'Q', "Q", 1}, {'W', "W", 1}, {'E', "E", 1}, {'R', "R", 1}, {'T', "T", 1}, {'Y', "Y", 1},
+                 {'U', "U", 1}, {'I', "I", 1}, {'O', "O", 1}, {'P', "P", 1}, {VK_OEM_4, "[", 1}, {VK_OEM_6, "]", 1},
+                 {VK_OEM_5, "\\", 1.5f}});
+    row(r1 + 2, {{VK_CAPITAL, "Caps", 1.75f}, {'A', "A", 1}, {'S', "S", 1}, {'D', "D", 1}, {'F', "F", 1}, {'G', "G", 1},
+                 {'H', "H", 1}, {'J', "J", 1}, {'K', "K", 1}, {'L', "L", 1}, {VK_OEM_1, ";", 1}, {VK_OEM_7, "'", 1},
+                 {VK_RETURN, "Enter", 2.25f}});
+    row(r1 + 3, {{VK_SHIFT, "Shift", 2.25f}, {'Z', "Z", 1}, {'X', "X", 1}, {'C', "C", 1}, {'V', "V", 1}, {'B', "B", 1},
+                 {'N', "N", 1}, {'M', "M", 1}, {VK_OEM_COMMA, ",", 1}, {VK_OEM_PERIOD, ".", 1}, {VK_OEM_2, "/", 1},
+                 {VK_SHIFT, "Shift", 2.75f}});
+    row(r1 + 4, {{VK_CONTROL, "Ctrl", 1.5f}, {0, "Win", 1.25f}, {VK_MENU, "Alt", 1.25f}, {VK_SPACE, "Space", 6.0f},
+                 {VK_MENU, "Alt", 1.25f}, {0, "Win", 1.25f}, {VK_CONTROL, "Ctrl", 2.5f}});
+    const float nx = 15.4f;   // (the navigation block and the arrows)
+    row(0, {{VK_SNAPSHOT, "PrtSc", 1}, {VK_SCROLL, "ScrLk", 1}, {VK_PAUSE, "Pause", 1}}, nx);
+    row(r1, {{VK_INSERT, "Ins", 1}, {VK_HOME, "Home", 1}, {VK_PRIOR, "PgUp", 1}}, nx);
+    row(r1 + 1, {{VK_DELETE, "Del", 1}, {VK_END, "End", 1}, {VK_NEXT, "PgDn", 1}}, nx);
+    row(r1 + 3, {{VK_UP, "Up", 1}}, nx + 1);
+    row(r1 + 4, {{VK_LEFT, "Left", 1}, {VK_DOWN, "Down", 1}, {VK_RIGHT, "Right", 1}}, nx);
+    // under the keyboard: the mouse (its body, the two buttons, the wheel's button, the side buttons) and what it does at the
+    // left; the colours, ReLink-R's own keys and the bindings the drawing has no key for at the right
+    const int below = ky0 + (int)std::lround((r1 + 5) * unit) + P(22);
+    const auto heading = [&](const char* t, int x, int y) {
+        SelectObject(dc, head_f);
+        SetTextColor(dc, kFaint);
+        startup_gdi::spaced(dc, t, x, y, P(2.5f), false);
+    };
+    const int col2 = body_l + (body_r - body_l) * 50 / 100;
+    {
+        heading("MOUSE", body_l, below);
+        const int mbw = (int)std::lround(2.5f * unit), mbh = (int)std::lround(3.7f * unit);
+        const int mbx = body_l + (int)std::lround(0.55f * unit), mby = below + P(22);
+        startup_gdi::round_rect(dc, mbx, mby, mbw, mbh, mbw / 2, kRule);
+        startup_gdi::round_rect(dc, mbx + 1, mby + 1, mbw - 2, mbh - 2, mbw / 2 - 1, blank);
+        const int bh = (int)std::lround(1.45f * unit), half = mbw / 2;
+        cap(VK_LBUTTON, "Left", mbx + P(3), mby + P(3), half - P(4), bh, P(10), true);
+        cap(VK_RBUTTON, "Right", mbx + half + P(1), mby + P(3), half - P(4), bh, P(10), true);
+        const int ww = std::max(P(30), mbw * 2 / 5), wh = (int)std::lround(0.95f * unit);
+        cap(VK_MBUTTON, "Mid", mbx + (mbw - ww) / 2, mby + bh + P(7), ww, wh, P(6), true);
+        const int sbw = (int)std::lround(0.95f * unit), sbh = (int)std::lround(0.8f * unit), sby = mby + bh + P(10) + wh;
+        cap(0x05, "M4", mbx - sbw * 2 / 3, sby, sbw, sbh, P(5), true);
+        cap(0x06, "M5", mbx - sbw * 2 / 3, sby + sbh + P(4), sbw, sbh, P(5), true);
+        // what it does, as words
+        const auto bound = [&](int vk) {
+            std::string t;
+            const auto it = uses.find(vk);
+            if (it != uses.end())
+                for (int c : it->second.controls) t += (t.empty() ? "" : ", ") + std::string(kbm_short(c));
+            return t.empty() ? std::string("nothing") : t;
+        };
+        const int tx = mbx + mbw + (int)std::lround(0.5f * unit), tw = col2 - tx - P(16);
+        int ty = mby;
+        const auto line = [&](const char* what, const std::string& v) {
+            SelectObject(dc, mouse_b);
+            SetTextColor(dc, kInk);
+            TextOutA(dc, tx, ty, what, (int)strlen(what));
+            const int ww2 = text_w(dc, what) + P(6);
+            SelectObject(dc, mouse_f);
+            SetTextColor(dc, kSoft);
+            ty += wrap_help(dc, v.c_str(), tw - ww2, tx + ww2, ty, true) + P(3);
+        };
+        line("Left", bound(VK_LBUTTON));
+        line("Right", bound(VK_RBUTTON));
+        line("Middle", bound(VK_MBUTTON));
+        line("Side", bound(0x05) + " / " + bound(0x06));
+        char sens[64];
+        snprintf(sens, sizeof sens, "%d%% (- and = change it)", opts.mouse_sens);
+        line("Moving it", std::string("turns the camera, ") + (opts.mouse_native ? "natively" : "as the right stick"));
+        line("Sensitivity", sens);
+        SelectObject(dc, mouse_f);
+        SetTextColor(dc, kFaint);
+        ty += P(4);
+        wrap_help(dc, "A click in the game's window takes the mouse; Esc lets it go.", tw, tx, ty, true);
+    }
+    {
+        int y = below;
+        heading("COLOURS", col2, y);
+        y += P(22);
+        SelectObject(dc, leg_f);
+        int x = col2;
+        for (int g = 0; g < 7; g++) {
+            const int tw = text_w(dc, kKbmGroupName[g]), need = P(16) + tw + P(14);
+            if (x + need > body_r) x = col2, y += text_h(dc) + P(5);
+            startup_gdi::round_rect(dc, x, y + (text_h(dc) - P(11)) / 2, P(11), P(11), P(3), kbm_colour(g));
+            SetTextColor(dc, kSoft);
+            TextOutA(dc, x + P(16), y, kKbmGroupName[g], (int)strlen(kKbmGroupName[g]));
+            x += need;
+        }
+        y += text_h(dc) + P(14);
+        heading("RELINK-R KEYS", col2, y);
+        y += P(22);
+        SelectObject(dc, leg_f);
+        SetTextColor(dc, kSoft);
+        const auto hk = [](int i) { return std::string(i >= 0 && i < kHotkeyNone ? tx_hotkey(i) : "None"); };
+        std::string menu = hk(opts.key_menu);
+        if (kbm_hotkey(opts.key_shot) != VK_F1 && kbm_hotkey(opts.key_full) != VK_F1 && kbm_hotkey(opts.key_menu) != VK_F1) menu += " or F1";
+        const std::string own[] = {"Menu: this menu (" + menu + ")", "Shot: a screenshot (" + hk(opts.key_shot) + ")",
+                                   "Full: fullscreen (" + hk(opts.key_full) + ")", "Free: lets the mouse go (Esc)",
+                                   "Sens- / Sens+: mouse sensitivity"};
+        for (const std::string& t : own) TextOutA(dc, col2, y, t.c_str(), (int)t.size()), y += text_h(dc) + P(2);
+        y += P(12);
+        std::string other;
+        for (const auto& [vk, use] : uses) {
+            if (std::find(drawn.begin(), drawn.end(), vk) != drawn.end() || use.controls.empty()) continue;
+            std::string t = std::string(key_name(vk)) + ": ";
+            for (size_t k = 0; k < use.controls.size(); k++) t += (k ? ", " : "") + std::string(kbm_short(use.controls[k]));
+            other += (other.empty() ? "" : ";  ") + t;
+        }
+        if (!other.empty()) {   // (the numeric pad's keys and others the drawing has not)
+            heading("ON KEYS NOT DRAWN", col2, y);
+            y += P(22);
+            SelectObject(dc, leg_f);
+            SetTextColor(dc, kInk);
+            wrap_help(dc, other.c_str(), body_r - col2, col2, y, true);
+        }
+    }
+    {   // the box: what the page shows and how to change it
+        startup_gdi::fill(dc, body_l - P(2), help_top + P(2), body_r - body_l + P(4), std::max(1, P(1)), kRule);
+        startup_gdi::round_rect(dc, body_l, help_top + P(12), P(3), P(kCtlHelpH) - P(20), P(1.5f), look.strip);
+        SelectObject(dc, help_f);
+        SetTextColor(dc, kHelp);
+        const char* text = "Your bindings as they are now: each key shows the Switch button it presses (\"+\": more than one). Enter "
+                           "changes them on the Buttons view; a click on a key goes to its binding there.";
+        wrap_help(dc, text, body_r - body_l - P(24), body_l + P(12), help_top + P(10), true);
+    }
+    // the buttons
+    startup_gdi::fill(dc, lx, foot_top, lw, std::max(1, P(1)), kRule);
+    SelectObject(dc, small);
+    const int fy = foot_top + P(kOptFootH) / 2;
+    int fx = lx + P(16);
+    const auto glyph = [&](const char* letter, COLORREF c, bool round) {
+        SetTextColor(dc, RGB(255, 255, 255));
+        const int d = P(19), gw = round ? d : text_w(dc, letter) + P(10);
+        startup_gdi::round_rect(dc, fx, fy - d / 2, gw, d, round ? d / 2 : P(5), c);
+        TextOutA(dc, fx + (gw - text_w(dc, letter)) / 2, fy - text_h(dc) / 2, letter, (int)strlen(letter));
+        fx += gw + P(6);
+    };
+    const auto say = [&](const char* t) {
+        SetTextColor(dc, kHelp);
+        TextOutA(dc, fx, fy - text_h(dc) / 2, t, (int)strlen(t));
+        fx += text_w(dc, t) + P(20);
+    };
+    (menu_dev == 2 ? glyph("A", kBlue, true) : glyph("Enter", kFaint, false)), say("Change bindings");
+    glyph(menu_dev == 2 ? "LB RB" : "Tab", kFaint, false), say("Buttons view");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
+    SelectObject(dc, old);
+    for (HFONT f : {strip_f, small, head_f, help_f, cap_f, use_f, use_s, leg_f, mouse_f, mouse_b}) DeleteObject(f);
+}
+
+
 void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
+    if (ctl_view) return paint_kbm_map(dc, w, h);   // (ReLink-R 0.0.15: the Keyboard & mouse view)
     using namespace cart;
     const float u = opt_u;
     const auto P = [u](float v) { return (int)std::lround(v * u); };
@@ -2852,7 +3218,7 @@ void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
     TextOutA(dc, lx + P(14), mid_top - text_h(dc) / 2, "Controls", 8);
     SelectObject(dc, small);
     SetTextColor(dc, kFaint);
-    const char* from = "Controls  >  Buttons";
+    const char* from = "Controls  >  Buttons      (Tab: Keyboard & mouse)";
     TextOutA(dc, lx + sw + P(12), mid_top - text_h(dc) / 2, from, (int)strlen(from));
     const std::string layout = std::string("Layout: ") + tx_pad_layout(opts.pad_layout);
     TextOutA(dc, lx + lw - P(16) - text_w(dc, layout), mid_top - text_h(dc) / 2, layout.c_str(), (int)layout.size());
@@ -2978,7 +3344,7 @@ void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
     };
     if (listening) glyph("Esc", kFaint, false), say("Cancel");
     else {
-        glyph("A", kBlue, true), say(csel == kControls ? "Reset" : "Bind");
+        (menu_dev == 2 ? glyph("A", kBlue, true) : glyph("Enter", kFaint, false)), say(csel == kControls ? "Reset" : "Bind");
         if (csel < kControls) {
             if (!keys_only(csel)) {
                 cart::triangle(dc, fx + P(5), fy, P(10), -1, kYellow), cart::triangle(dc, fx + P(17), fy, P(10), 1, kYellow);
@@ -2987,7 +3353,8 @@ void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
             }
             glyph("Del", kFaint, false), say("Clear");
         }
-        glyph("B", kGreen, true), say("Back");
+        glyph(menu_dev == 2 ? "LB RB" : "Tab", kFaint, false), say("Map");
+        (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     }
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, name_f, name_b, cell_f, cell_b, head_f, help_f, mark_f}) DeleteObject(f);
@@ -3698,6 +4065,11 @@ int menu_item_count(int i) { return i >= 0 && i < kItems ? item_counts[i].load(s
 int menu_link_age() { return link_age.load(std::memory_order_relaxed); }
 void menu_option_set(int id, int value) {
     if (id == HOS_PROMPTS_TEX_ID) return prompt_tex_announce(value);   // (relink: the button font's family and bindings, host/prompts.c)
+    if (id == HOS_PROMPTS_KEYS_ID || id == HOS_PROMPTS_KEYS_Y_ID) return prompt_tex_keys(id, value);   // (ReLink-R 0.0.14)
+    if (id == HOS_PROMPTS_DEVICE_ID) {   // (ReLink-R 0.0.14: Auto's device in use; 0.0.15: the menu's prompts too, until it is used)
+        if (!menu_dev_chosen && (value == 1 || value == 2)) menu_dev = value;
+        return prompt_tex_device(value);
+    }
     if (id == OOT_CHEAT_AGE_ID) {   // (relink: the Travel page's list is of Link's age)
         if (link_age.exchange(value, std::memory_order_relaxed) != value && page == 6) menu_refresh = true;
         return;
@@ -3895,6 +4267,14 @@ void menu_tick() {
         last_x = mx, last_y = my, mouse_read = true;                     // menu as it opens leaves the selection alone)
         if (!mouse) ptr.pressed = 0, ptr.wheel = 0;
     }
+    {   // (ReLink-R 0.0.15) the device the menu's prompts show: the last that pressed something while it is open
+        bool keys_any = mouse && (ptr.pressed || ptr.wheel);
+        for (int i = 1; i < K_N; i++) keys_any |= held[i];
+        const int was = menu_dev;
+        if (open_now.load() && pad_press) menu_dev = 2, menu_dev_chosen = true;
+        else if (open_now.load() && keys_any) menu_dev = 1, menu_dev_chosen = true;
+        if (menu_dev != was) changed = true;
+    }
     // (closing with a setting that takes a restart changed: the restart question first, Later already chosen on it)
     auto later = [&] {
         int now[mr::kMax];
@@ -3955,6 +4335,15 @@ void menu_tick() {
         }
         if (changed && open_now.load()) redraw_menu(scale);
     } else if (open_now.load() && page == 1) {   // (relink) the Controls page
+        // (ReLink-R 0.0.15) a key bound anew to Switch A, B, X or Y: the HUD cross's keyboard letters follow at once (the first
+        // key, or the second when the first is cleared, as host/prompts.c chose them at the start)
+        const auto rebound = [] {
+            const auto key = [](int b) {
+                const int k = host->binding(HOS_BIND_KEY, b, 0);
+                return k ? k : host->binding(HOS_BIND_KEY, b, 1);
+            };
+            prompt_tex_rebind(key(HOS_SW_A), key(HOS_SW_B), key(HOS_SW_X), key(HOS_SW_Y));
+        };
         if (!can_bind()) page = 0;
         else if (listening) {
             if (press[5] || prof_now() > listen_end) listening = 0, changed = true;   // (Esc, or nothing for a while)
@@ -3983,7 +4372,24 @@ void menu_tick() {
                     save();
                 }
             }
+        } else if (ctl_view) {   // (ReLink-R 0.0.15) the Keyboard & mouse view: Tab, LB / RB the Buttons view, Enter too, Esc back
+            if (mouse && (ptr.pressed & HOS_MOUSE_LEFT)) {   // (a click on a key: its binding on the Buttons view)
+                for (const KbmHitKey& k : kbm_hit)
+                    if (mx >= k.l && mx < k.r && my >= k.t && my < k.b) {
+                        for (int i = 0; i < kControls; i++)
+                            if (host->binding(HOS_BIND_KEY, controls[i].button, 0) == k.vk ||
+                                host->binding(HOS_BIND_KEY, controls[i].button, 1) == k.vk) {
+                                csel = i, ccol = 1, ctl_view = 0, controls_sc.reveal = true, changed = true;
+                                break;
+                            }
+                        break;
+                    }
+            }
+            if (mouse && (ptr.pressed & HOS_MOUSE_RIGHT)) press[5] = true;
+            if (press[5]) page = 0, ctl_view = 0, changed = true;
+            else if (tab_left || tab_right || press[7]) ctl_view = 0, changed = true;
         } else {
+            if (tab_left || tab_right) ctl_view = 1, changed = true;   // (ReLink-R 0.0.15: the Keyboard & mouse view)
             if (mouse) {   // (the mouse: the row under it selected, a click on a binding listens for its new input, on
                            // Reset resets; the wheel moves the selection, a right click goes back)
                 // (where paint_controls_cart put each row and column: controls_hit)
@@ -4028,7 +4434,7 @@ void menu_tick() {
                 save();
             }
         }
-        if (changed) redraw_menu(scale);
+        if (changed) rebound(), redraw_menu(scale);
     } else if (open_now.load() && page == 2) {
         // (the Cheats rows that choose with Left and Right: Set time, Inventory item, Change quantity, Teleport)
         auto chooses = [](int row) { return row == 4 || row == 5 || row == 6 || row == 8; };
@@ -4237,6 +4643,8 @@ void menu_tick() {
             if (inside && my < oh.tabs_bottom) {
                 for (int t = 0; t < TAB_COUNT; t++)
                     if (mx >= oh.tab_l[t] && mx < oh.tab_r[t]) over_tab = t;
+                for (int c = 0; c < 2; c++)   // (ReLink-R 0.0.15: the end chips, the previous and the next tab)
+                    if (mx >= oh.chip_l[c] && mx < oh.chip_r[c]) over_tab = TAB_COUNT + c;
             } else if (inside && my >= oh.body_top && my < oh.body_bottom) {
                 for (int k = 0; k < oh.rows && k < count; k++)
                     if (my >= oh.row_top[k] && my < oh.row_bottom[k]) over_row = k;
@@ -4272,7 +4680,8 @@ void menu_tick() {
                 sel = over_row, changed = true;
             }
             if ((ptr.pressed & HOS_MOUSE_LEFT) && drag_row < 0) {
-                if (over_tab >= 0 && over_tab != cur_tab) cur_tab = over_tab, changed = true;
+                if (over_tab >= TAB_COUNT) (over_tab == TAB_COUNT ? tab_left : tab_right) = true;
+                else if (over_tab >= 0 && over_tab != cur_tab) cur_tab = over_tab, changed = true;
                 else if (over_row >= 0) {
                     Row& d = rows[tab_row_to_global(cur_tab, over_row)];
                     if (!d.value) press[7] = true;   // (a page: as Enter)
@@ -4313,7 +4722,8 @@ void menu_tick() {
         if (press[7] && &r == &rows[kCheatsRow]) page = 2, changed = true;
         else if (press[7] && &r == &rows[kQuitRow]) {   // (Quit game: asked first, Back the default)
             if (app_window()) page = 5, ask_sel = 0, ask_quit = true, changed = true;
-        } else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
+        } else if (press[7] && !r.value && can_bind())
+            page = 1, csel = 0, ccol = 0, ctl_view = !strcmp(r.name, "Keyboard & mouse map"), changed = true;
         if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or the bottom face button, as Right)
             if (press[7]) press[4] = true;
             set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);

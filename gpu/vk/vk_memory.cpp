@@ -788,6 +788,24 @@ std::vector<uint32_t> region_gen(kPages / kRegionPages);
 // (and the generation every page of a region was written at, at least: a large stamp (a storage buffer a dispatch may
 // write, hundreds of MB) marks whole regions, not 512 pages each; it took dispatches 8-150 ms)
 std::vector<uint32_t> region_full(kPages / kRegionPages);
+// (ReLink-R 0.0.15, RX_VK_MSYNC_BLOCKS) a third level: the newest generation of each block of 64 pages (256 KB), raised with
+// every page and whole region stamped, so it is never below a page's generation in the block. A mirror sync skips a clean
+// block of a dirty 2 MB region instead of reading its 64 page generations: the parallel replay's pre-sync walked 140,000 pages
+// a big command buffer to find 1,500 dirty ones (1.1 ms on the serial lead-in). Every step of the walk for a clean page is
+// gated on its being dirty, so the skip changes nothing synced. RX_VK_MSYNC_BLOCKS=0: the page walk as before
+constexpr uint64_t kBlockPages = 64;
+std::vector<uint32_t> block_gen(kPages / kBlockPages);
+bool msync_blocks_on() {
+    static const bool on = !(getenv("RX_VK_MSYNC_BLOCKS") && atoi(getenv("RX_VK_MSYNC_BLOCKS")) == 0);
+    return on;
+}
+/// (ReLink-R 0.0.15) RX_VK_MSYNC_BLOCKS_CHECK=1: a block the summary calls clean is walked all the same and nothing is skipped; any page
+/// in it newer than the pool's sync is counted and logged (the first 40): a miss of the summary. The picture is the full walk's
+std::atomic<int64_t> st_blk_checked{0}, st_blk_missed{0};
+bool msync_blocks_check() {
+    static const bool on = getenv("RX_VK_MSYNC_BLOCKS_CHECK") && atoi(getenv("RX_VK_MSYNC_BLOCKS_CHECK")) != 0;
+    return on;
+}
 inline uint32_t load_u32(uint32_t& x) {
     return std::atomic_ref<uint32_t>(x).load(std::memory_order_acquire);
 }
@@ -809,6 +827,7 @@ void stamp_page(uint64_t p, uint32_t g) {
         std::fill(c.get(), c.get() + kChunkPages, 0u);
     }
     store_u32(c[p % kChunkPages], g);
+    store_u32(block_gen[p / kBlockPages], g);   // (before the region's: a reader that sees the region's sees the block's)
     region_gen[p / kRegionPages] = g;
 }
 } // namespace
@@ -1003,6 +1022,41 @@ void memory_meter_range(uint64_t guest, uint64_t size) {
     meter_bases.emplace(guest, 1);
     if (!meter_seen.exchange(true)) logf("vk: fast sync: the exposure meter is met, the presenting thread's captures no longer wait");
 }
+namespace {
+struct MeterTrack { int64_t n = 0; uint64_t value = 0; };
+std::unordered_map<uint64_t, MeterTrack> meter_track;   // (meter_mu)
+}
+void memory_meter_dispatched(uint64_t guest, uint64_t value) {
+    if (!guest) return;
+    std::lock_guard lk(meter_mu);
+    MeterTrack& t = meter_track[guest];
+    t.n++, t.value = std::max(t.value, value);
+}
+namespace {
+struct SkyNote { uint64_t guest = 0; uint32_t n = 0; uint64_t value = 0; };
+SkyNote sky_notes[4];   // (meter_mu; the newest few places the sky light's sums were added into)
+int sky_next = 0;
+}
+void memory_sky_note(uint64_t guest, uint32_t n, uint64_t value) {
+    if (!guest || !n) return;
+    std::lock_guard lk(meter_mu);
+    for (SkyNote& k : sky_notes)
+        if (k.guest == guest) { k.n = n, k.value = value; return; }
+    sky_notes[sky_next] = {guest, n, value};
+    sky_next = (sky_next + 1) % 4;
+}
+bool memory_sky_find(uint64_t guest, uint64_t size, uint64_t* at, uint32_t* n, uint64_t* value) {
+    std::lock_guard lk(meter_mu);
+    for (const SkyNote& k : sky_notes)
+        if (k.guest && k.guest >= guest && k.guest + k.n <= guest + size) { *at = k.guest, *n = k.n, *value = k.value; return true; }
+    return false;
+}
+void memory_meter_take(uint64_t guest, int64_t* n, uint64_t* value) {
+    std::lock_guard lk(meter_mu);
+    MeterTrack& t = meter_track[guest];
+    *n = t.n, *value = t.value;
+    t.n = 0;
+}
 void memory_protect_gpu(uint64_t guest, uint64_t size) {
     diff_gpu_wrote(guest, size);   // (ReLink-R 0.0.13, RX_VK_MSYNC_DIFF: a bare entry's guessed range, whatever RX_VK_PROTECT_BARE)
     if (!size || !protect_bare_on()) return;
@@ -1032,6 +1086,7 @@ void memory_stamp(uint64_t guest, uint64_t size) {
     for (uint64_t p = p0; p <= p1;) {
         if (p % kRegionPages == 0 && p + kRegionPages - 1 <= p1) {   // (a whole region)
             store_u32(region_full[p / kRegionPages], g);
+            for (uint64_t b = 0; b < kRegionPages / kBlockPages; b++) store_u32(block_gen[p / kBlockPages + b], g);
             region_gen[p / kRegionPages] = g;
             p += kRegionPages;
             continue;
@@ -2455,6 +2510,13 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                          cap_ms, wait_max_ms);
             }
             st_cut += !done;
+            {   // (ReLink-R 0.0.15, RX_VK_LOG_CUTS=1: each cut wait with the frame log's clock, prof_now, to match one-frame faults to it)
+                static const bool log_cuts = getenv("RX_VK_LOG_CUTS") && atoi(getenv("RX_VK_LOG_CUTS")) != 0;
+                static std::atomic<int> told_cuts{0};
+                if (log_cuts && !done && told_cuts++ < 2000)
+                    logf("vk: capture wait cut at t=%lld ns after %d ms (value %llu, done %llu, %zu late pages)", (long long)prof_now(), cap_ms,
+                         (unsigned long long)c->late_value, (unsigned long long)vk_timeline_completed(), c->late.size());
+            }
             if (++st_waits % 1200 == 0)
                 logf("vk: captures' waits for late pages: %lld, %lld of them cut; the cap now %d ms (RX_VK_CAPTURE_WAIT_MAX_MS %d%s, "
                      "the waits' 90th percentile %.1f ms)", (long long)st_waits.load(), (long long)st_cut.load(), cap_ms,
@@ -3555,8 +3617,8 @@ void append_capture_copy(std::vector<VkBufferCopy>& runs, const VkBufferCopy& ne
 // refresh; a page once written by the GPU stays out for good, its live copy as before). A page copied any other way (from a
 // capture, in a segment, kept for the GPU, put off by the lazy write-back, no staging room) loses its hashes. A new mirror
 // (mirror_make) has a new id: no hash of an older one holds. Changed chunks go as the mirror syncs' pass (RX_VK_MSYNC_PASS) reads
-// the captures. RX_VK_MSYNC_DIFF=0 (the default until the owner's check): off, as 0.0.12; 1: hashed and counted, whole pages
-// copied live as before (the measure); 2: changed chunks only. RX_VK_MSYNC_DIFF_GROUP=<1|2|4|8|16> chunks: the copy granularity.
+// the captures. RX_VK_MSYNC_DIFF=0: off, as 0.0.12; 1: hashed and counted, whole pages
+// copied live as before (the measure); 2 (the default since 0.0.14: Market 40.4 -> 50.0 FPS at native 1080p, Silent, 33.7 -> 5.2 MB synced a frame): changed chunks only. RX_VK_MSYNC_DIFF_GROUP=<1|2|4|8|16> chunks: the copy granularity.
 struct DiffPage {
     uint32_t rec = 0;   // (the mirror epoch of the sync that recorded the hashes; 0: none)
     uint32_t mid = 0;   // (the mirror they describe)
@@ -3572,7 +3634,7 @@ uint32_t diff_void_all = 0;                      // (a GPU write too large to no
 int diff_mode() {
     static const int v = [] {
         const char* e = getenv("RX_VK_MSYNC_DIFF");
-        const int m = e ? std::clamp(atoi(e), 0, 2) : 0;
+        const int m = e ? std::clamp(atoi(e), 0, 2) : 2;   // (0.0.14: on by default, after the A/B of 2026-11-27)
         logf("vk: mirror syncs' chunk diff (RX_VK_MSYNC_DIFF=%d): %s", m,
              m == 2 ? "on: the live pages' changed 256-byte chunks only, from a snapshot" : m == 1 ? "measured only, whole pages copied" : "off");
         return m;
@@ -3654,6 +3716,8 @@ struct DiffStats {
 } dst_;
 
 /// The pages of the pool the CPU wrote since its mirror's sync, copied in (the upload command buffer)
+// (ReLink-R 0.0.14) the pre-sync's counts (memory_presync_stats): the replay thread's alone
+int64_t ps_pools, ps_clean, ps_walked, ps_dirty, ps_dirty_here, ps_clean_ns, ps_dirty_ns;
 void mirror_sync(Pool& p) {
     p.synced_epoch = mirror_epoch;
     p.sync_seg = texture_segment();
@@ -3683,9 +3747,28 @@ void mirror_sync(Pool& p) {
             page += kRegionPages;   // (a clean 2 MB region)
             continue;
         }
+        if (page % kBlockPages == 0 && msync_blocks_on() && load_u32(block_gen[page / kBlockPages]) <= p.synced_gen) {
+            if (!msync_blocks_check()) {
+                page += kBlockPages;   // (ReLink-R 0.0.15: a clean block of 64 pages)
+                continue;
+            }
+            const uint64_t end = std::min<uint64_t>(page + kBlockPages, (p.hi + 4095) >> kPageShift);
+            for (uint64_t q = page; q < end; q++)
+                if (page_gen(q) > p.synced_gen) {
+                    const int64_t m = st_blk_missed.fetch_add(1);
+                    if (m < 40)
+                        logf("vk: RX_VK_MSYNC_BLOCKS_CHECK: page %#llx is gen %u, its block's summary %u, the pool %#llx synced at %u: "
+                             "the summary missed it (%lld so far)", (unsigned long long)(q << kPageShift), page_gen(q),
+                             load_u32(block_gen[page / kBlockPages]), (unsigned long long)p.lo, (unsigned)p.synced_gen, (long long)m + 1);
+                }
+            if (st_blk_checked.fetch_add(1) % 200000 == 199999)
+                logf("vk: RX_VK_MSYNC_BLOCKS_CHECK: %lld clean blocks walked all the same, %lld pages the summary missed",
+                     (long long)st_blk_checked.load(), (long long)st_blk_missed.load());
+        }
         const uint32_t pg = page_gen(page);
         const bool dirty = pg > p.synced_gen;
         if (dirty) p.cpu_dirty_epoch = mirror_epoch;
+        ps_walked++, ps_dirty_here += dirty;   // (ReLink-R 0.0.14: memory_presync_stats)
         if (dirty && gpu_page(page)) {   // (diagnostic: see memory_stamp_gpu)
             st_sync_gpu_pages++;
             gpu_over_by_pool[p.lo]++;
@@ -4855,9 +4938,19 @@ void memory_sync_mirrors_before_segments() {
     for (auto& kv : imported) {
         Pool& p = kv.second;
         if (p.mstate != Pool::MIRROR_ON || p.synced_epoch == mirror_epoch) continue;
+        const auto t0 = std::chrono::steady_clock::now();   // (ReLink-R 0.0.14: memory_presync_stats)
+        ps_dirty_here = 0;
         mirror_sync(p);
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        ps_pools++, ps_dirty += ps_dirty_here;
+        if (ps_dirty_here) ps_dirty_ns += ns; else ps_clean++, ps_clean_ns += ns;
         p.sync_seg = 0;
     }
+}
+void memory_presync_stats(double* pools, double* clean, double* walked, double* dirty, double* clean_ms, double* dirty_ms) {
+    *pools = (double)ps_pools, *clean = (double)ps_clean, *walked = (double)ps_walked, *dirty = (double)ps_dirty;
+    *clean_ms = ps_clean_ns / 1e6, *dirty_ms = ps_dirty_ns / 1e6;
+    ps_pools = ps_clean = ps_walked = ps_dirty = ps_clean_ns = ps_dirty_ns = 0;
 }
 
 /// A pool's mirror made, filled in the recording's upload command buffer: all of it, then the pages a capture holds
