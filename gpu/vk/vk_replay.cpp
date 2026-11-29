@@ -2795,6 +2795,7 @@ void do_submit(const uint64_t* handles, int n) {   // (RX_VK_ASYNC=0: on the sub
     run_submit(handles, n, ++q_values, 0, true);
 }
 
+int drain_why_now = -1;   // (the drain forcing waits now: an index of st_forced; sync_order_mu)
 /// A stopped queue on (forced: past the wait it stopped at), then its later submits, as far as their waits allow
 void resume_queue(uint64_t queue, bool forced) {
     QueueRun& q = qruns[queue];
@@ -2821,6 +2822,18 @@ void resume_queue(uint64_t queue, bool forced) {
             q.handles.clear();
             const uint8_t* from = forced ? op_next(q.p) : q.p;
             (forced ? st_forced_waits : st_resumed)++;
+            if (forced) {   // (ReLink-R 0.0.15, RX_VK_LOG_FORCED=1: each wait gone past with the frame log's clock, prof_now)
+                static const bool log_forced = getenv("RX_VK_LOG_FORCED") && atoi(getenv("RX_VK_LOG_FORCED")) != 0;
+                static int told_forced = 0;
+                if (log_forced && told_forced++ < 4000) {
+                    const nvn_p_wait_event w = wait_at(q.p);
+                    static const char* const why_s[5] = {"present", "release", "wait", "time", "?"};
+                    logf("vk: wait gone past at t=%lld ns (%s; submission %llu, queue %#llx, event %#llx %s %u, has %u)", (long long)prof_now(),
+                         why_s[drain_why_now >= 0 && drain_why_now < 4 ? drain_why_now : 4], (unsigned long long)q.value,
+                         (unsigned long long)queue, (unsigned long long)w.gpu, w.mode == 0 ? "==" : ">=", w.value,
+                         event_value_in(ev_values, w.gpu));
+                }
+            }
             if (!run_submit(handles.data(), (int)handles.size(), q.value, queue, false, q.cb, from, true)) return;
             continue;
         }
@@ -2849,6 +2862,7 @@ void drain(int why) {
     st_stopped_max_ms = std::max(st_stopped_max_ms,
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - blocked_since).count());
     burst_begin(0);
+    drain_why_now = why;
     for (;;) {
         schedule();
         uint64_t best = UINT64_MAX, bq = 0;
@@ -2857,6 +2871,7 @@ void drain(int why) {
         if (best == UINT64_MAX) break;
         resume_queue(bq, qruns[bq].waiting);
     }
+    drain_why_now = -1;
     burst_end();
     update_blocked();
 }
@@ -5189,13 +5204,57 @@ void submit_q(const uint64_t* handles, int n, uint64_t queue) {
 void submit(const uint64_t* handles, int n) {
     submit_q(handles, n, 0);
 }
+// ---- (ReLink-R 0.0.15) The present holds for stopped work. A present forced every queue stopped at an event wait past it
+// (drain 0): the frame's lit passes, stopped at the wait for work another of the game's threads had not submitted yet, ran
+// before that work and read what it makes before it was made - for one frame the lit scene black, Link a silhouette, the HUD
+// right (HeyListen measured the same on its order thread: every dark frame on a present that forced its lit passes' waits,
+// events short of their values; its fix, pipe4c: the present held until the waits are met). Here the present lets the
+// game's other threads submit for up to RX_VK_PRESENT_HOLD_MS (0: off, as before) while what they set lets the stopped work
+// on as its waits are met; only what is still stopped after that is forced, as before. Taken only with a queue stopped at
+// the present (~90 presents in a 37,000-frame tour) ----
+std::atomic<int64_t> st_ph_holds{0}, st_ph_met{0}, st_ph_timeouts{0}, st_ph_us{0};
+int present_hold_ms() {
+    static const int v = getenv("RX_VK_PRESENT_HOLD_MS") ? std::max(0, std::min(200, atoi(getenv("RX_VK_PRESENT_HOLD_MS")))) : 0;
+    return v;
+}
+void present_hold(std::unique_lock<std::mutex>& order) {   // (order: sync_order_mu, held on entry and on return)
+    const int ms = present_hold_ms();
+    if (!ms || !blocked_n.load()) return;
+    burst_begin(0);
+    schedule();
+    burst_end();
+    update_blocked();
+    if (!blocked_n.load()) return;
+    const auto t0 = std::chrono::steady_clock::now(), until = t0 + std::chrono::milliseconds(ms);
+    st_ph_holds++;
+    bool met = false;
+    while (std::chrono::steady_clock::now() < until) {
+        order.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        order.lock();
+        burst_begin(0);   // (a signal from the CPU the thread that made it could not act on)
+        schedule();
+        burst_end();
+        update_blocked();
+        if (!blocked_n.load()) { met = true; break; }
+    }
+    const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    st_ph_us += us;
+    (met ? st_ph_met : st_ph_timeouts)++;
+    static const bool log_forced = getenv("RX_VK_LOG_FORCED") && atoi(getenv("RX_VK_LOG_FORCED")) != 0;
+    if (log_forced || st_ph_holds.load() % 50 == 1)
+        logf("vk: present held %.2f ms for stopped work at t=%lld ns: %s (holds %lld, met %lld, timed out %lld, %.1f ms in all; "
+             "RX_VK_PRESENT_HOLD_MS %d)", us / 1000.0, (long long)prof_now(), met ? "its waits met" : "still stopped, forced",
+             (long long)st_ph_holds.load(), (long long)st_ph_met.load(), (long long)st_ph_timeouts.load(), st_ph_us.load() / 1000.0, ms);
+}
 void present(const nvn_tex* t, const int crop[4]) {
     present_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     value_at_present.store(value_begun.load(std::memory_order_relaxed), std::memory_order_relaxed);   // (vk_present_value)
     if (!async_on()) {
         if (defer_main_replay_on()) drain_deferred_submits();
-        std::lock_guard order(sync_order_mu);
+        std::unique_lock order(sync_order_mu);
         if (sync_waits_on()) {
+            present_hold(order);
             drain(0);   // (the frame's work whole before it is shown)
             update_blocked();
             present_value = ++q_values;
