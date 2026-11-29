@@ -3195,6 +3195,7 @@ thread_local std::vector<PeekBind> peek_binds;   // (build_descriptors fills it 
 struct SkySums { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0, size = 0; };
 thread_local SkySums sky_sums;
 thread_local SkySums meter_out;   // (relink, RX_VK_METER_ZERO: where an exposure program's sums were bound)
+thread_local uint64_t meter_out_guest = 0;   // (ReLink-R 0.0.15, RX_VK_METER_LOG: that block's guest address)
 // (ReLink-R 0.0.4, RX_VK_DISPATCH_HAZARDS, default 1, 0: off) A dispatch after other dispatches waited for all of them (a full
 // barrier: ~160 a frame in Castle Town, each a few microseconds of an idle GPU, more on a laptop's GPU held to low clocks). It now
 // waits only when it has to: when nothing but dispatches was recorded since the last barrier, on the same command buffer, and no
@@ -3310,7 +3311,7 @@ bool null_tex_wanted(const Stage& st, const Shader::TextureDescriptor& d) {
 void build_descriptors(const NvnState& s, const Program& p) {
     if (peek_prog(p.key)) peek_binds.clear();
     if (p.key == kSkySumsProgram || p.key == kSkyRgblProgram) sky_sums = {};   // (relink: bound again below)
-    if (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) meter_out = {};
+    if (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) meter_out = {}, meter_out_guest = 0;
     dw().reset();
     hz_build.clear();
     // (the exposure meter's and the sky light's programs have a buffer cleared right before them, after the barrier's place)
@@ -3442,6 +3443,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if ((p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && d.is_written && b && n == 0x1040) {
                     memory_meter_range(host->gpu_guest(base), n);
                     meter_out = SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)};
+                    meter_out_guest = host->gpu_guest(base);
                     if (fast_sync_part("RX_VK_METER_ZERO")) memory_no_late(host->gpu_guest(base), n);
                 }
                 // (relink) OoT's sky light accumulators: where they were bound, for the dispatch's reset (kSkySumsProgram)
@@ -10482,6 +10484,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         // GPU its zeros reach the mirror late, or a write-back lands over them first and the old sums come back: the next
         // frame's are added on top (twice the light). Cleared here right before each, as the sky light's below
         static const bool meter_zero = fast_sync_part("RX_VK_METER_ZERO");
+        if ((p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && meter_out_guest)   // (ReLink-R 0.0.15: RX_VK_METER_LOG)
+            memory_meter_dispatched(meter_out_guest, rec_value);
         if (meter_zero && (p.key == 0x435a0138b9013040ull || p.key == 0x592079442d7129daull) && meter_out.buffer && meter_out.size >= 16 &&
             !(meter_out.offset & 3)) {
             vkCmdFillBuffer(cmd, meter_out.buffer, meter_out.offset, 16, 0);

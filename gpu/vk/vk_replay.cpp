@@ -3273,12 +3273,42 @@ void invalidate(uint64_t gpu, uint64_t size) {
             std::array<uint32_t, 4> w{};
             host->gpu_read(gpu, w.data(), 16);
             std::lock_guard lk(mu);
+            // (ReLink-R 0.0.15, RX_VK_METER_HOLD_PENDING, on by default; =0 as before) a zero is held only while the block has new sums
+            // on their way: a meter dispatch into it since its last read. With none, the zero is the block's true value (the game's own
+            // store after its last read, as the console's GPU leaves it): at Hyrule Castle's entrance one of the two meter programs
+            // never runs, and the hold handed the game that block's last sums from the zone before at every read (472 of 555 reads
+            // standing, 1,562 turning: RX_VK_METER_LOG), and wrote them into guest memory: the exposure adapted to another place's
+            // light, the scene overexposed
+            static const bool pending_only = !getenv("RX_VK_METER_HOLD_PENDING") || atoi(getenv("RX_VK_METER_HOLD_PENDING")) != 0;
+            int64_t n = 0;
+            uint64_t v = 0;
+            memory_meter_take(host->gpu_guest(gpu), &n, &v);
+            bool held = false;
+            static std::atomic<int64_t> st_true_zero{0};
             if (w[0] | w[1] | w[2] | w[3]) {
                 last[gpu] = w;
+            } else if (pending_only && !n) {
+                st_true_zero++;   // (no new sums since the last read: the zero stands)
             } else if (auto it = last.find(gpu); it != last.end()) {
                 host->gpu_write(gpu, it->second.data(), 16);
                 st_given++;
+                held = true;
             }
+            {   // (ReLink-R 0.0.15, RX_VK_METER_LOG=<rows>: each read of a meter block with the frame log's clock, what it found, whether
+                // it was held, the meter dispatches into that block since its last read and whether the newest of them was done on the
+                // GPU: a zero with a dispatch not done = read before its result landed; a zero with no dispatch = no new sums at all)
+                static const int rows = getenv("RX_VK_METER_LOG") ? atoi(getenv("RX_VK_METER_LOG")) : 0;
+                static std::atomic<int> told{0};
+                if (rows > 0 && told++ < rows) {
+                    const uint64_t done = vk_timeline_completed();
+                    logf("vk: meter read t=%lld ns %#llx: %08x %08x %08x %08x%s; dispatches since last read %lld, newest in %llu, done %llu (%s)",
+                         (long long)prof_now(), (unsigned long long)host->gpu_guest(gpu), w[0], w[1], w[2], w[3], held ? " zero HELD" : "",
+                         (long long)n, (unsigned long long)v, (unsigned long long)done, !n ? "no dispatch" : v > done ? "NOT DONE" : "done");
+                }
+            }
+            if (st_reads.load() % 2000 == 1999 && st_true_zero.load())
+                logf("vk: exposure sums: %lld zero reads of a block with no new sums kept as zero (RX_VK_METER_HOLD_PENDING)",
+                     (long long)st_true_zero.exchange(0));
             if (++st_reads % 2000 == 0)
                 logf("vk: exposure sums: 2000 reads, %lld of them given the last result again (RX_VK_METER_HOLD)", (long long)st_given.exchange(0));
         }

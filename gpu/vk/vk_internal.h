@@ -205,6 +205,10 @@ bool vk_rec_wait(uint64_t seq, uint32_t ms);  // (and a wait for one of its numb
 /// it; and whether guest is one
 void memory_meter_range(uint64_t guest, uint64_t size);
 bool memory_is_meter(uint64_t guest);
+/// (ReLink-R 0.0.15, RX_VK_METER_LOG) a meter program's dispatch into block guest, recorded in submission value; and at a read, the
+/// dispatches since the last read of it (taken: the count starts again) and the newest one's value
+void memory_meter_dispatched(uint64_t guest, uint64_t value);
+void memory_meter_take(uint64_t guest, int64_t* n, uint64_t* value);
 /// (relink) The game no longer held for the GPU's whole frame at its first submit. RX_VK_FAST_SYNC=1 turns
 /// on its four parts together; each has its own variable, which decides when it is set ("0": off):
 ///   RX_VK_METER_ZERO  the exposure meter's sums cleared on the GPU right before the programs that add to them

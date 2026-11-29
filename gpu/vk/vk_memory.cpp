@@ -1022,6 +1022,22 @@ void memory_meter_range(uint64_t guest, uint64_t size) {
     meter_bases.emplace(guest, 1);
     if (!meter_seen.exchange(true)) logf("vk: fast sync: the exposure meter is met, the presenting thread's captures no longer wait");
 }
+namespace {
+struct MeterTrack { int64_t n = 0; uint64_t value = 0; };
+std::unordered_map<uint64_t, MeterTrack> meter_track;   // (meter_mu)
+}
+void memory_meter_dispatched(uint64_t guest, uint64_t value) {
+    if (!guest) return;
+    std::lock_guard lk(meter_mu);
+    MeterTrack& t = meter_track[guest];
+    t.n++, t.value = std::max(t.value, value);
+}
+void memory_meter_take(uint64_t guest, int64_t* n, uint64_t* value) {
+    std::lock_guard lk(meter_mu);
+    MeterTrack& t = meter_track[guest];
+    *n = t.n, *value = t.value;
+    t.n = 0;
+}
 void memory_protect_gpu(uint64_t guest, uint64_t size) {
     diff_gpu_wrote(guest, size);   // (ReLink-R 0.0.13, RX_VK_MSYNC_DIFF: a bare entry's guessed range, whatever RX_VK_PROTECT_BARE)
     if (!size || !protect_bare_on()) return;
