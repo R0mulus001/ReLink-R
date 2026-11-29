@@ -1032,6 +1032,25 @@ void memory_meter_dispatched(uint64_t guest, uint64_t value) {
     MeterTrack& t = meter_track[guest];
     t.n++, t.value = std::max(t.value, value);
 }
+namespace {
+struct SkyNote { uint64_t guest = 0; uint32_t n = 0; uint64_t value = 0; };
+SkyNote sky_notes[4];   // (meter_mu; the newest few places the sky light's sums were added into)
+int sky_next = 0;
+}
+void memory_sky_note(uint64_t guest, uint32_t n, uint64_t value) {
+    if (!guest || !n) return;
+    std::lock_guard lk(meter_mu);
+    for (SkyNote& k : sky_notes)
+        if (k.guest == guest) { k.n = n, k.value = value; return; }
+    sky_notes[sky_next] = {guest, n, value};
+    sky_next = (sky_next + 1) % 4;
+}
+bool memory_sky_find(uint64_t guest, uint64_t size, uint64_t* at, uint32_t* n, uint64_t* value) {
+    std::lock_guard lk(meter_mu);
+    for (const SkyNote& k : sky_notes)
+        if (k.guest && k.guest >= guest && k.guest + k.n <= guest + size) { *at = k.guest, *n = k.n, *value = k.value; return true; }
+    return false;
+}
 void memory_meter_take(uint64_t guest, int64_t* n, uint64_t* value) {
     std::lock_guard lk(meter_mu);
     MeterTrack& t = meter_track[guest];

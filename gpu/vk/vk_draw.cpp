@@ -3195,6 +3195,7 @@ thread_local std::vector<PeekBind> peek_binds;   // (build_descriptors fills it 
 struct SkySums { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0, size = 0; };
 thread_local SkySums sky_sums;
 thread_local SkySums meter_out;   // (relink, RX_VK_METER_ZERO: where an exposure program's sums were bound)
+thread_local uint64_t sky_sums_guest = 0;    // (ReLink-R 0.0.15, RX_VK_SKY_LOG: the sky sums' window's guest address)
 thread_local uint64_t meter_out_guest = 0;   // (ReLink-R 0.0.15, RX_VK_METER_LOG: that block's guest address)
 // (ReLink-R 0.0.4, RX_VK_DISPATCH_HAZARDS, default 1, 0: off) A dispatch after other dispatches waited for all of them (a full
 // barrier: ~160 a frame in Castle Town, each a few microseconds of an idle GPU, more on a laptop's GPU held to low clocks). It now
@@ -3449,7 +3450,8 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // (relink) OoT's sky light accumulators: where they were bound, for the dispatch's reset (kSkySumsProgram)
                 if (((p.key == kSkySumsProgram && d.cbuf_offset == 0x20) || (p.key == kSkyRgblProgram && d.cbuf_offset == 0x30)) &&
                     d.cbuf_index == 0 && d.count == 1)
-                    sky_sums = b ? SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)} : SkySums{};
+                    sky_sums = b ? SkySums{b.buffer, b.offset + (addr - base), n - (addr - base)} : SkySums{},
+                    sky_sums_guest = b ? host->gpu_guest(base) + (addr - base) : 0;
                 if (((p.key == kSkySumsProgram && d.cbuf_offset == 0x20) || (p.key == kSkyRgblProgram && d.cbuf_offset == 0x30)) &&
                     d.cbuf_index == 0 && d.count == 1 && b && !getenv("RX_VK_NO_SKY_ZERO"))
                     memory_no_late(host->gpu_guest(base) + (addr - base), std::min<uint64_t>(n - (addr - base), 0x100));
@@ -10507,6 +10509,8 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         if (!off && !(at & 3) && at + n <= sky_sums.size) {
             vkCmdFillBuffer(cmd, sky_sums.buffer, sky_sums.offset + at, n, 0);
             full_barrier(cmd);
+            static const bool sky_log = getenv("RX_VK_SKY_LOG") != nullptr;   // (ReLink-R 0.0.15: where they are, for their reads)
+            if (sky_log && sky_sums_guest) memory_sky_note(sky_sums_guest + at, n, rec_value);
         } else if (!off) {
             static std::atomic<int> told{0};
             if (told++ < 4)

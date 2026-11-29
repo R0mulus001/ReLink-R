@@ -3313,6 +3313,31 @@ void invalidate(uint64_t gpu, uint64_t size) {
                 logf("vk: exposure sums: 2000 reads, %lld of them given the last result again (RX_VK_METER_HOLD)", (long long)st_given.exchange(0));
         }
     }
+    {   // (ReLink-R 0.0.15, RX_VK_SKY_LOG=<rows>) the rare one-frame fault (the scenery unlit, sky / fog / HUD right): does the game read
+        // the sky light's sums as zero (cleared on the GPU right before their adds) at its frames? Each zero read is logged with the
+        // frame log's clock, and whether the adds' submission was done; a count of all reads every 5,000. Off: nothing is done
+        static const int rows = getenv("RX_VK_SKY_LOG") ? atoi(getenv("RX_VK_SKY_LOG")) : 0;
+        uint64_t at = 0, sv = 0;
+        uint32_t sn = 0;
+        if (rows > 0 && size && memory_sky_find(host->gpu_guest(gpu), size, &at, &sn, &sv)) {
+            static std::atomic<int64_t> st_reads{0}, st_zero{0};
+            static std::atomic<int> told{0};
+            uint32_t w[16]{};
+            sn = std::min<uint32_t>(sn, sizeof w);
+            host->gpu_read(gpu + (at - host->gpu_guest(gpu)), w, sn);
+            bool zero = true;
+            for (uint32_t i = 0; i < sn / 4; i++) zero &= w[i] == 0;
+            if (zero) {
+                st_zero++;
+                const uint64_t done = vk_timeline_completed();
+                if (told++ < rows)
+                    logf("vk: sky sums read ZERO t=%lld ns %#llx +%u: adds in %llu, done %llu (%s)", (long long)prof_now(),
+                         (unsigned long long)at, sn, (unsigned long long)sv, (unsigned long long)done, sv > done ? "NOT DONE" : "done");
+            }
+            if (++st_reads % 5000 == 0)
+                logf("vk: sky sums: 5000 reads, %lld zero (RX_VK_SKY_LOG)", (long long)st_zero.exchange(0));
+        }
+    }
     if (size && size <= 0x4000 && !memory_readback_wait_on()) {
         static const bool pace_off = getenv("RX_VK_READBACK_PACE") == nullptr;
         static const uint64_t pace_ns = (uint64_t)(getenv("RX_VK_READBACK_PACE_MS") ? std::max(0, atoi(getenv("RX_VK_READBACK_PACE_MS"))) : 10) * 1000000ull;
