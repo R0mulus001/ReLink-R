@@ -427,12 +427,12 @@ static volatile LONG keys_abx = 0, keys_y = 0;   /* (ReLink-R 0.0.14: the keyboa
 /* The renderer told what the font was given (the family, 0 when the game's own font stays, and Switch A, B, X and Y's
    inputs); rx_backend.c rx_start calls it again once the renderer is there, for a font opened before that */
 static volatile LONG live_on;        /* (ReLink-R 0.0.14, Auto's: defined with the texts' rewrite below) */
-static int live_start_keys;
+static int live_start_keys, live_force_keys;   /* (defined below, with Auto's texts) */
 int hos_input_device(void);
 void hos_prompts_announce(void) {
     const LONG v = InterlockedCompareExchange(&tex_value, -1, -1);
     if (v >= 0 && InterlockedCompareExchange(&live_on, 0, 0))   /* (ReLink-R 0.0.14, Auto: the device before the family) */
-        rx_option_set(HOS_PROMPTS_DEVICE_ID, hos_input_device() ? hos_input_device() : (live_start_keys ? 1 : 2));
+        rx_option_set(HOS_PROMPTS_DEVICE_ID, live_force_keys ? 1 : hos_input_device() ? hos_input_device() : (live_start_keys ? 1 : 2));
     if (v >= 0 && (v & 3) == FAM_KEYBOARD) {   /* (ReLink-R 0.0.14: the keys before the family, which latches them) */
         rx_option_set(HOS_PROMPTS_KEYS_ID, (int)InterlockedCompareExchange(&keys_abx, 0, 0));
         rx_option_set(HOS_PROMPTS_KEYS_Y_ID, (int)InterlockedCompareExchange(&keys_y, 0, 0));
@@ -460,10 +460,14 @@ static char table_path[MAX_PATH];    /* (prompts/rsizetable.zs, served for table
 #define KEY_BASE 0xF7C0u
 static volatile LONG live_on;        /* (Auto's font served: the hooks rewrite) */
 static int live_start_keys;          /* (the device at the start, until something is pressed: 1 the keyboard) */
+/* (ReLink-R 0.0.15) Keyboard (not Auto): the live font too, the device held at the keyboard: the texts' keys follow a binding
+   changed in the menu while the game runs, as Auto's do (the font made at the start had the start's keys in its slots) */
+static int live_force_keys;
 int hos_input_device(void);          /* nn_hid.c: 1 keyboard, 2 controller, 0 nothing pressed yet */
 
 static int live_keys_now(void) {
     const int d = hos_input_device();
+    if (live_force_keys) return 1;
     return d ? d == 1 : live_start_keys;
 }
 /* the code a Switch button code or a key's code is to be now; c itself when it stays */
@@ -516,6 +520,7 @@ static void mark_box(uint64_t box, uint32_t bits) {   /* (the box's status bits 
 /* nn_hid.c: the device in use changed (1 the keyboard, 2 a controller): Auto's HUD cross follows it (the texts follow as the game
    shows them, text_rewrite) */
 void hos_prompts_device(int d) {
+    if (live_force_keys) return;   /* (ReLink-R 0.0.15, Keyboard: the keys whatever is pressed) */
     if (InterlockedCompareExchange(&live_on, 0, 0)) rx_option_set(HOS_PROMPTS_DEVICE_ID, d);
 }
 /* the site text boxes' layout (f_8152aec0) and draw (f_8152b670), nx2/oot_patches.py */
@@ -546,6 +551,11 @@ static void decide(void) {
         live = 1;
         fam = FAM_KEYBOARD;
         hos_log("prompts: Auto: the prompts follow the device in use (now %s)", present ? "a controller" : "the keyboard");
+    } else if (fam == FAM_KEYBOARD && !getenv("HOS_PROMPTS_KEYBOARD_FIXED")) {
+        /* (ReLink-R 0.0.15) Keyboard: Auto's live font with the device held at the keyboard, so a key bound anew in the menu shows in
+           the texts as the game lays them out again. HOS_PROMPTS_KEYBOARD_FIXED=1: the font with the start's keys, as before */
+        live = 1, live_start_keys = 1, live_force_keys = 1;
+        hos_log("prompts: Keyboard: the texts show the keys bound now (a binding changed in the menu shows as they are laid out again)");
     }
     const int keyboard = fam == FAM_KEYBOARD;
     int pad[HOS_SW_N], binding[HOS_SW_N];
