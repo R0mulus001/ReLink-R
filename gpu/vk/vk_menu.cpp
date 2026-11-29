@@ -4335,6 +4335,15 @@ void menu_tick() {
         }
         if (changed && open_now.load()) redraw_menu(scale);
     } else if (open_now.load() && page == 1) {   // (relink) the Controls page
+        // (ReLink-R 0.0.15) a key bound anew to Switch A, B, X or Y: the HUD cross's keyboard letters follow at once (the first
+        // key, or the second when the first is cleared, as host/prompts.c chose them at the start)
+        const auto rebound = [] {
+            const auto key = [](int b) {
+                const int k = host->binding(HOS_BIND_KEY, b, 0);
+                return k ? k : host->binding(HOS_BIND_KEY, b, 1);
+            };
+            prompt_tex_rebind(key(HOS_SW_A), key(HOS_SW_B), key(HOS_SW_X), key(HOS_SW_Y));
+        };
         if (!can_bind()) page = 0;
         else if (listening) {
             if (press[5] || prof_now() > listen_end) listening = 0, changed = true;   // (Esc, or nothing for a while)
@@ -4425,7 +4434,7 @@ void menu_tick() {
                 save();
             }
         }
-        if (changed) redraw_menu(scale);
+        if (changed) rebound(), redraw_menu(scale);
     } else if (open_now.load() && page == 2) {
         // (the Cheats rows that choose with Left and Right: Set time, Inventory item, Change quantity, Teleport)
         auto chooses = [](int row) { return row == 4 || row == 5 || row == 6 || row == 8; };

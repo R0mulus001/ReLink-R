@@ -142,6 +142,23 @@ public:
         if (id == HOS_PROMPTS_KEYS_ID) keys_abx_.store(v);
         else keys_y_.store(v);
     }
+    /// (ReLink-R 0.0.15) the keys bound to Switch A, B, X and Y changed while the game runs (the menu's Controls page): the
+    /// keyboard's letters follow at once, the generation moved so the four are uploaded again. Nothing while the letters are
+    /// not the keyboard's (another family, the game's own, or not latched yet)
+    void rebind(int a, int b, int x, int y) {
+        if (state() != 1 || family_ != 3) return;
+        const int k[4] = {a & 255, b & 255, x & 255, y & 255};
+        bool moved = false;
+        for (int i = 0; i < 4; i++)
+            if (key_[i].exchange(k[i]) != k[i]) moved = true;
+        if (moved) {
+            gen_.fetch_add(1);
+            char line[112];
+            snprintf(line, sizeof line, "prompts: the HUD cross's keys rebound: A key 0x%02X, B key 0x%02X, X key 0x%02X, Y key 0x%02X",
+                     k[0], k[1], k[2], k[3]);
+            log_(line);
+        }
+    }
     /// (ReLink-R 0.0.14, Auto) the device in use: a change moves the generation, and the four letters are uploaded again
     void device(int d) {
         live_.store(true);
@@ -189,8 +206,9 @@ public:
         const int i = which(table_, blocks);
         if (family_ == 3) {   // (ReLink-R 0.0.14: the key bound to that Switch button, its mask)
             if (i >= 0 && live_.load() && !live_keys_.load()) return 2;   // (Auto, a controller in use: the game's own letter)
-            if (i < 0 || key_[i] <= 0 || key_[i] > 255) return 0;
-            std::memcpy(blocks, keys_.masks.data() + (size_t)keys_.index[key_[i]] * kBlocks, kBlocks);
+            const int key = i >= 0 ? key_[i].load() : 0;
+            if (i < 0 || key <= 0 || key > 255) return 0;
+            std::memcpy(blocks, keys_.masks.data() + (size_t)keys_.index[key] * kBlocks, kBlocks);
             if (!used_.exchange(true)) log_(shows_.c_str());
             return 1;
         }
@@ -231,7 +249,8 @@ private:
             } else {
                 on_ = true;
                 char k[96];
-                snprintf(k, sizeof k, " A key 0x%02X, B key 0x%02X, X key 0x%02X, Y key 0x%02X", key_[0], key_[1], key_[2], key_[3]);
+                snprintf(k, sizeof k, " A key 0x%02X, B key 0x%02X, X key 0x%02X, Y key 0x%02X", key_[0].load(), key_[1].load(),
+                         key_[2].load(), key_[3].load());
                 shows_ = std::string("prompts: the HUD cross's letters are the keyboard's keys:") + k;   // (logged at the first use)
             }
             if (!line.empty()) log_(line.c_str());
@@ -259,7 +278,7 @@ private:
     Log log_;
     Load keys_load_;                 // (ReLink-R 0.0.14: keytex_keys.bin)
     KeyTable keys_;
-    int key_[4] = {};
+    std::atomic<int> key_[4] = {};   // (ReLink-R 0.0.15: atomic, rebind changes them while the game runs)
     std::atomic<int> keys_abx_{0}, keys_y_{0};
     std::atomic<bool> live_{false}, live_keys_{true};   // (ReLink-R 0.0.14, Auto)
     std::atomic<int> gen_{0};
@@ -279,6 +298,7 @@ namespace mkwvk {
 void prompt_tex_announce(int value);              // (vk_menu.cpp menu_option_set, HOS_PROMPTS_TEX_ID)
 void prompt_tex_keys(int id, int value);          // (ReLink-R 0.0.14: HOS_PROMPTS_KEYS_ID, HOS_PROMPTS_KEYS_Y_ID)
 void prompt_tex_device(int value);                // (ReLink-R 0.0.14: HOS_PROMPTS_DEVICE_ID)
+void prompt_tex_rebind(int a, int b, int x, int y);   // (ReLink-R 0.0.15: the menu rebound Switch A, B, X or Y's key)
 int prompt_tex_gen();                             // (ReLink-R 0.0.14: vk_texture.cpp, a letter chosen at another generation)
 int prompt_tex_apply(uint8_t* blocks);            // (vk_texture.cpp upload, a texture of the shape: prompt_tex_shape)
 int prompt_tex_state();                           // (vk_texture.cpp texture_touch: a letter uploaded before it was known)
