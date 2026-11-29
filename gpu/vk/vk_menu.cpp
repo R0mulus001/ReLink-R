@@ -1019,7 +1019,11 @@ std::atomic<bool> open_now{false};
 bool menu_refresh = false;
 // (relink) the mouse (menu_tick): the tab under the cursor (-1 none); the slider held with the left button (its row in
 // the tab, -1 none)
-int hover_tab = -1;
+int hover_tab = -1;   // (TAB_COUNT, TAB_COUNT + 1: the tab strip's end chips, the previous and the next tab)
+// (ReLink-R 0.0.15, HeyListen's prompt bar) the device the menu's own prompts show, one at a time: 1 the keyboard (and mouse),
+// 2 a controller; the last that pressed something while the menu is open, Auto prompts' device in use before that
+int menu_dev = 1;
+bool menu_dev_chosen = false;   // (something was pressed in the menu: Auto's device no longer decides)
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
 bool is_slider(const Row& r) { return r.value == &opts.sharpness || r.value == &opts.up_sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume; }
@@ -1838,6 +1842,7 @@ int& opt_scroll = opt_sc.px;   // (how far the rows are scrolled up, in pixels, 
 /// Where paint_options put each part, in the menu's pixels (the mouse: menu_tick)
 struct OptHit {
     int tab_l[TAB_COUNT] = {}, tab_r[TAB_COUNT] = {}, tabs_bottom = 0;
+    int chip_l[2] = {}, chip_r[2] = {};   // (ReLink-R 0.0.15: the strip's end chips, the previous and the next tab)
     int body_top = 0, body_bottom = 0;            // (the rows' visible band)
     int rows = 0, row_top[kRows] = {}, row_bottom[kRows] = {};
     int kind[kRows] = {};                         // (0 a list, 1 a switch, 2 choices, 3 a slider, 4 a page)
@@ -1930,11 +1935,27 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     // each keeps the place and width it had as a strip (the shown one wider), so what a click finds is unchanged
     static const char* const titles[TAB_COUNT] = {"Graphics", "Gameplay", "Controls"};
     const float units = 1.3f + (TAB_COUNT - 1);
-    int x = lx;
+    // (ReLink-R 0.0.15, HeyListen's tab strip) the previous and the next tab's key at the strip's ends: Q and E, or LB and RB
+    const int chip_w = P(32), tabs_l = lx + chip_w + P(6), tabs_w = lw - 2 * (chip_w + P(6));
+    {
+        HFONT f = face(11.5f * u, 2);
+        HGDIOBJ was = SelectObject(dc, f);
+        const char* const chip_t[2] = {menu_dev == 2 ? "LB" : "Q", menu_dev == 2 ? "RB" : "E"};
+        const int ct = ly + P(9), chh = P(kOptTabH) - P(16);
+        for (int i = 0; i < 2; i++) {
+            const int cx = i ? lx + lw - chip_w - P(2) : lx + P(2);
+            startup_gdi::round_rect(dc, cx, ct, chip_w, chh, P(6), hover_tab == TAB_COUNT + i ? kRule : mix(kLabel, kRule, 0.55f));
+            SetTextColor(dc, hover_tab == TAB_COUNT + i ? kInk : kSoft);
+            TextOutA(dc, cx + (chip_w - text_w(dc, chip_t[i])) / 2, ct + (chh - text_h(dc)) / 2, chip_t[i], (int)strlen(chip_t[i]));
+            opt_hit.chip_l[i] = cx, opt_hit.chip_r[i] = cx + chip_w;
+        }
+        SelectObject(dc, was), DeleteObject(f);
+    }
+    int x = tabs_l;
     for (int t = 0; t < TAB_COUNT; t++) {
         const bool on = t == cur_tab;
-        const int tw = (int)std::lround((float)(lw - P(3) * (TAB_COUNT - 1)) * (on ? 1.3f : 1.0f) / units);
-        const int right = t == TAB_COUNT - 1 ? lx + lw : x + tw;
+        const int tw = (int)std::lround((float)(tabs_w - P(3) * (TAB_COUNT - 1)) * (on ? 1.3f : 1.0f) / units);
+        const int right = t == TAB_COUNT - 1 ? tabs_l + tabs_w : x + tw;
         const int pt = ly + P(5), ph = P(kOptTabH) - P(8);
         if (on || hover_tab == t) startup_gdi::round_rect(dc, x + P(4), pt, right - x - P(8), ph, P(10), on ? RGB(0x26, 0x22, 0x52) : mix(kLabel, RGB(0x26, 0x22, 0x52), 0.5f));
         HFONT f = face(15 * u, 1);
@@ -2139,39 +2160,9 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
     SelectObject(dc, small);
     const int fy = foot_top + P(kOptFootH) / 2 + P(2);
     int fx = lx + P(16);
-    {   // (key caps: a word's, or two caps with an arrow drawn in each: up and down, left and right)
-        const char* const keys[][2] = {{"Choose", "^v"}, {"Change", "<>"}, {"Tabs", "Q E"}, {"Close", "Esc"}};
-        int kx = W - lx - P(8);
-        const int ch = P(20), ar = P(8);
-        const auto cap = [&](int x, int cw) { startup_gdi::round_rect(dc, x, fy - ch / 2, cw, ch, P(4), kInk); };
-        const auto arrow = [&](int cx, char d) {
-            if (d == '<') cart::triangle(dc, cx, fy, ar, -1, kShell);
-            else if (d == '>') cart::triangle(dc, cx, fy, ar, 1, kShell);
-            else if (d == '^') cart::triangle(dc, cx, fy, ar, 0, kShell);
-            else for (int i = 0; i <= ar / 2; i++) startup_gdi::fill(dc, cx - (ar / 2 - i), fy - ar / 4 + i, 2 * (ar / 2 - i) + 1, 1, kShell);
-        };
-        for (int i = 3; i >= 0; i--) {
-            const bool arrows = i < 2;
-            if (arrows) {
-                for (int a = 1; a >= 0; a--) {
-                    kx -= ch;
-                    cap(kx, ch);
-                    arrow(kx + ch / 2, keys[i][1][a]);
-                    if (a) kx -= P(3);
-                }
-            } else {
-                const int cw = std::max(ch, text_w(dc, keys[i][1]) + P(12));
-                kx -= cw;
-                cap(kx, cw);
-                SetTextColor(dc, kShell);
-                TextOutA(dc, kx + (cw - text_w(dc, keys[i][1])) / 2, fy - text_h(dc) / 2, keys[i][1], (int)strlen(keys[i][1]));
-            }
-            kx -= P(6) + text_w(dc, keys[i][0]);
-            SetTextColor(dc, kHelp);
-            TextOutA(dc, kx, fy - text_h(dc) / 2, keys[i][0], (int)strlen(keys[i][0]));
-            kx -= P(18);
-        }
-    }
+    // (ReLink-R 0.0.15, HeyListen's prompt bar) one device's prompts at a time, the one in use: the keyboard's keys as key caps,
+    // or the controller's buttons; what the selected row's confirm does first, then Change, Choose, the tabs and Close
+    const int skind = row_kind(selected);
     const auto glyph = [&](const char* letter, COLORREF c) {
         const int d = P(19);
         startup_gdi::round_rect(dc, fx, fy - d / 2, d, d, d / 2, c);
@@ -2179,28 +2170,52 @@ void paint_options(HDC dc, uint32_t w, uint32_t h) {
         TextOutA(dc, fx + (d - text_w(dc, letter)) / 2, fy - text_h(dc) / 2, letter, (int)strlen(letter));
         fx += d + P(6);
     };
+    const int ch = P(20), ar = P(8);
+    const auto keycap = [&](const char* word) {   // (a key cap with its word)
+        const int cw = std::max(ch, text_w(dc, word) + P(12));
+        startup_gdi::round_rect(dc, fx, fy - ch / 2, cw, ch, P(4), kInk);
+        SetTextColor(dc, kShell);
+        TextOutA(dc, fx + (cw - text_w(dc, word)) / 2, fy - text_h(dc) / 2, word, (int)strlen(word));
+        fx += cw + P(6);
+    };
+    const auto arrows = [&](bool updown, bool pad) {   // (two caps with an arrow in each; a controller's: the D-pad's two arrows)
+        for (int a = 0; a < 2; a++) {
+            const int cx = fx + ch / 2;
+            if (pad) startup_gdi::round_rect(dc, fx + P(3), fy - ch / 2 + P(3), ch - P(6), ch - P(6), P(3), kFaint);
+            else startup_gdi::round_rect(dc, fx, fy - ch / 2, ch, ch, P(4), kInk);
+            const COLORREF ink = pad ? RGB(255, 255, 255) : kShell;
+            if (!updown) cart::triangle(dc, cx, fy, ar, a ? 1 : -1, ink);
+            else if (!a) cart::triangle(dc, cx, fy, ar, 0, ink);
+            else for (int i = 0; i <= ar / 2; i++) startup_gdi::fill(dc, cx - (ar / 2 - i), fy - ar / 4 + i, 2 * (ar / 2 - i) + 1, 1, ink);
+            fx += ch + P(3);
+        }
+        fx += P(3);
+    };
     const auto say = [&](const char* t) {
         SetTextColor(dc, kHelp);
         TextOutA(dc, fx, fy - text_h(dc) / 2, t, (int)strlen(t));
         fx += text_w(dc, t) + P(20);
     };
-    const int skind = row_kind(selected);
-    if (skind == 4 || skind == 1) glyph("A", kBlue), say(skind == 4 ? "Open" : "Switch");
-    else {
-        cart::triangle(dc, fx + P(5), fy, P(10), -1, kYellow), cart::triangle(dc, fx + P(17), fy, P(10), 1, kYellow);
-        fx += P(28);
-        say("Change");
+    const bool pad = menu_dev == 2;
+    if (skind == 4 || skind == 1) {
+        if (pad) glyph("A", kBlue);
+        else keycap("Enter");
+        say(skind == 4 ? "Open" : "Switch");
     }
-    glyph("B", kGreen), say("Back");
-    {   // (the tabs: the bumpers, Q and E)
+    if (skind != 4) arrows(false, pad), say("Change");
+    arrows(true, pad), say("Choose");
+    if (pad) {
         const char* t = "LB RB";
         const int tw = text_w(dc, t) + P(10), th = P(19);
         startup_gdi::round_rect(dc, fx, fy - th / 2, tw, th, P(5), kFaint);
         SetTextColor(dc, RGB(255, 255, 255));
         TextOutA(dc, fx + P(5), fy - text_h(dc) / 2, t, (int)strlen(t));
         fx += tw + P(6);
-        say("Tabs");
-    }
+    } else keycap("Q"), fx -= P(3), keycap("E");
+    say("Tabs");
+    if (pad) glyph("B", kGreen);
+    else keycap("Esc");
+    say("Close");
     SelectObject(dc, old);   // (ReLink-R 0.0.14: the version is at the top's right)
     for (HFONT f : {small, name_f, name_b, value_f, chip_f, chip_b, head_f, help_f, tag_f}) DeleteObject(f);
 }
@@ -2631,7 +2646,7 @@ void paint_list(HDC dc, uint32_t w, uint32_t h, bool inv) {
         fx += P(28);
         say("Section");
     } else glyph("LB RB", kFaint, false), say("Section");
-    glyph("B", kGreen, true), say("Back");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, name_f, name_b, value_f, chip_b, head_f, help_f, tag_f}) DeleteObject(f);
 }
@@ -2847,7 +2862,7 @@ void paint_travel_cart(HDC dc, uint32_t w, uint32_t h) {
     say("Area");
     glyph("X", kFaint, true), say("Child / Adult");
     glyph("Y", kYellow, true), say("Picture again");
-    glyph("B", kGreen, true), say("Back");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, chip_b, chip_f, name_f, name_b, head_f, help_f, big, go_f}) DeleteObject(f);
 }
@@ -3173,9 +3188,9 @@ void paint_kbm_map(HDC dc, uint32_t w, uint32_t h) {
         TextOutA(dc, fx, fy - text_h(dc) / 2, t, (int)strlen(t));
         fx += text_w(dc, t) + P(20);
     };
-    glyph("A", kBlue, true), say("Change bindings");
-    glyph("Tab", kFaint, false), say("Buttons view");
-    glyph("B", kGreen, true), say("Back");
+    (menu_dev == 2 ? glyph("A", kBlue, true) : glyph("Enter", kFaint, false)), say("Change bindings");
+    glyph(menu_dev == 2 ? "LB RB" : "Tab", kFaint, false), say("Buttons view");
+    (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, head_f, help_f, cap_f, use_f, use_s, leg_f, mouse_f, mouse_b}) DeleteObject(f);
 }
@@ -3329,7 +3344,7 @@ void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
     };
     if (listening) glyph("Esc", kFaint, false), say("Cancel");
     else {
-        glyph("A", kBlue, true), say(csel == kControls ? "Reset" : "Bind");
+        (menu_dev == 2 ? glyph("A", kBlue, true) : glyph("Enter", kFaint, false)), say(csel == kControls ? "Reset" : "Bind");
         if (csel < kControls) {
             if (!keys_only(csel)) {
                 cart::triangle(dc, fx + P(5), fy, P(10), -1, kYellow), cart::triangle(dc, fx + P(17), fy, P(10), 1, kYellow);
@@ -3338,8 +3353,8 @@ void paint_controls_cart(HDC dc, uint32_t w, uint32_t h) {
             }
             glyph("Del", kFaint, false), say("Clear");
         }
-        glyph("Tab", kFaint, false), say("Map");
-        glyph("B", kGreen, true), say("Back");
+        glyph(menu_dev == 2 ? "LB RB" : "Tab", kFaint, false), say("Map");
+        (menu_dev == 2 ? glyph("B", kGreen, true) : glyph("Esc", kFaint, false)), say("Back");
     }
     SelectObject(dc, old);
     for (HFONT f : {strip_f, small, name_f, name_b, cell_f, cell_b, head_f, help_f, mark_f}) DeleteObject(f);
@@ -4051,7 +4066,10 @@ int menu_link_age() { return link_age.load(std::memory_order_relaxed); }
 void menu_option_set(int id, int value) {
     if (id == HOS_PROMPTS_TEX_ID) return prompt_tex_announce(value);   // (relink: the button font's family and bindings, host/prompts.c)
     if (id == HOS_PROMPTS_KEYS_ID || id == HOS_PROMPTS_KEYS_Y_ID) return prompt_tex_keys(id, value);   // (ReLink-R 0.0.14)
-    if (id == HOS_PROMPTS_DEVICE_ID) return prompt_tex_device(value);   // (ReLink-R 0.0.14: Auto's device in use)
+    if (id == HOS_PROMPTS_DEVICE_ID) {   // (ReLink-R 0.0.14: Auto's device in use; 0.0.15: the menu's prompts too, until it is used)
+        if (!menu_dev_chosen && (value == 1 || value == 2)) menu_dev = value;
+        return prompt_tex_device(value);
+    }
     if (id == OOT_CHEAT_AGE_ID) {   // (relink: the Travel page's list is of Link's age)
         if (link_age.exchange(value, std::memory_order_relaxed) != value && page == 6) menu_refresh = true;
         return;
@@ -4248,6 +4266,14 @@ void menu_tick() {
         moved = mouse && mouse_read && (mx != last_x || my != last_y);   // (not the first read: a cursor resting over the
         last_x = mx, last_y = my, mouse_read = true;                     // menu as it opens leaves the selection alone)
         if (!mouse) ptr.pressed = 0, ptr.wheel = 0;
+    }
+    {   // (ReLink-R 0.0.15) the device the menu's prompts show: the last that pressed something while it is open
+        bool keys_any = mouse && (ptr.pressed || ptr.wheel);
+        for (int i = 1; i < K_N; i++) keys_any |= held[i];
+        const int was = menu_dev;
+        if (open_now.load() && pad_press) menu_dev = 2, menu_dev_chosen = true;
+        else if (open_now.load() && keys_any) menu_dev = 1, menu_dev_chosen = true;
+        if (menu_dev != was) changed = true;
     }
     // (closing with a setting that takes a restart changed: the restart question first, Later already chosen on it)
     auto later = [&] {
@@ -4608,6 +4634,8 @@ void menu_tick() {
             if (inside && my < oh.tabs_bottom) {
                 for (int t = 0; t < TAB_COUNT; t++)
                     if (mx >= oh.tab_l[t] && mx < oh.tab_r[t]) over_tab = t;
+                for (int c = 0; c < 2; c++)   // (ReLink-R 0.0.15: the end chips, the previous and the next tab)
+                    if (mx >= oh.chip_l[c] && mx < oh.chip_r[c]) over_tab = TAB_COUNT + c;
             } else if (inside && my >= oh.body_top && my < oh.body_bottom) {
                 for (int k = 0; k < oh.rows && k < count; k++)
                     if (my >= oh.row_top[k] && my < oh.row_bottom[k]) over_row = k;
@@ -4643,7 +4671,8 @@ void menu_tick() {
                 sel = over_row, changed = true;
             }
             if ((ptr.pressed & HOS_MOUSE_LEFT) && drag_row < 0) {
-                if (over_tab >= 0 && over_tab != cur_tab) cur_tab = over_tab, changed = true;
+                if (over_tab >= TAB_COUNT) (over_tab == TAB_COUNT ? tab_left : tab_right) = true;
+                else if (over_tab >= 0 && over_tab != cur_tab) cur_tab = over_tab, changed = true;
                 else if (over_row >= 0) {
                     Row& d = rows[tab_row_to_global(cur_tab, over_row)];
                     if (!d.value) press[7] = true;   // (a page: as Enter)
