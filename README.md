@@ -1,3 +1,9 @@
+> **ReLink-R is now Timeless Aether: https://github.com/R0mulus001/Timeless-Aether**
+>
+> New versions are published only there. Existing ReLink-R installs update to it from their launcher (the `v0.1.1` release
+> of this repository carries the Timeless Aether 0.1.1 installer under the names the ReLink-R updater looks for). This
+> repository stays as the history of ReLink-R 0.0.x to 0.1.0; it no longer builds releases.
+
 # ReLink-R
 
 **A fork of [Project ReLink](https://github.com/pixl27/ProjectReLink) by pixl27** (GPL-3.0-or-later, see `NOTICE.md`), with
